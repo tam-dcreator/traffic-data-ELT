@@ -70,9 +70,11 @@ EXPECTED_REJECTED = int(_EXP["silver"]["rejected_records"])
 # Bronze test key / Silver test suffix are derived from fixture names + the
 # `test` layer suffix; still overridable via env for ad-hoc runs.
 _SRC_ZIP = _EXP["source"]["bronze_zip_name"]
-_TEST_SUFFIX = _EXP["layer_suffix"]["test"]
-BRONZE_KEY = os.environ.get("BRONZE_KEY", f"bronze/pneuma/{_TEST_SUFFIX}/{_SRC_ZIP}")
-SILVER_OUTPUT_SUBPATH = _TEST_SUFFIX
+# `test` environment segment. It is inserted BETWEEN the layer prefix and the
+# data prefix (silver/test/pneuma/... , gold/test/pneuma/...), making test
+# output a sibling of — never a child of — the production leaf, so a recursive
+# production read can never glob the test subtree.
+_TEST_ENV = _EXP["layer_suffix"]["test"]
 
 # ---------------------------------------------------------------------------
 # Integration test
@@ -93,10 +95,16 @@ def test_silver_pipeline_parity():
 
     aws = AwsConfig.from_env()
 
-    silver_path = (
-        f"s3://{aws.bucket}/"
-        f"{aws.silver_key('pneuma', 'trajectories', SILVER_OUTPUT_SUBPATH)}/"
+    bronze_key = os.environ.get(
+        "BRONZE_KEY", aws.bronze_key(_SRC_ZIP, env=_TEST_ENV)
     )
+    # Write to a run-versioned Silver prefix under the isolated test env, mirroring
+    # the production model: the run prefix is the snapshot, validation enforces
+    # archive_csv_count == distinct source_file, and Gold would read this exact
+    # prefix (not the parent directory).
+    import uuid as _uuid
+    silver_run_id = "r" + _uuid.uuid4().hex[:10]
+    silver_path = aws.silver_run_root(silver_run_id, env=_TEST_ENV) + "/"
 
     # Build or reuse a local SparkSession (databricks-connect replaces this
     # with a remote session transparently when configured).
@@ -108,25 +116,30 @@ def test_silver_pipeline_parity():
         with tempfile.TemporaryDirectory(prefix="traffic_elt_integration_") as tmp:
             archive = download_and_extract(
                 bucket=aws.bucket,
-                bronze_key=BRONZE_KEY,
+                bronze_key=bronze_key,
                 tmp_dir=tmp,
                 region=aws.region,
             )
 
-            assert archive.extracted_csv_path.exists(), (
-                f"extracted CSV not found: {archive.extracted_csv_path}"
-            )
+            assert archive.csv_count >= 1, "no CSVs extracted from Bronze ZIP"
+            for _p in archive.extracted_csv_paths:
+                assert _p.exists(), f"extracted CSV not found: {_p}"
 
-            # ── 2. Write Silver ──────────────────────────────────────────────
+            # ── 2. Write Silver (ALL extracted CSVs → one write) ─────────────
             result = write_silver(
                 spark=spark,
-                csv_path=archive.extracted_csv_path,
-                bronze_key=BRONZE_KEY,
+                csv_paths=archive.extracted_csv_paths,
+                bronze_key=bronze_key,
                 silver_s3_path=silver_path,
-                coalesce_partitions=1,
+                run_id=silver_run_id,
             )
 
             assert result.status == "success", f"Silver write failed: {result.error}"
+            # Distributed-write evidence: Spark wrote at least one Parquet part
+            # file (packed across CSV boundaries via maxRecordsPerFile), and
+            # every archive CSV contributed rows.
+            assert result.output_file_count >= 1
+            assert result.csv_count == archive.csv_count
 
             # ── 3. V1/V2 parity assertions ───────────────────────────────────
             assert result.logical_vehicle_count == EXPECTED_LOGICAL_VEHICLES, (
@@ -146,10 +159,11 @@ def test_silver_pipeline_parity():
                 spark=spark,
                 silver_path=silver_path,
                 expected_row_count=EXPECTED_FRAME_ROWS,
+                expected_source_file_count=archive.csv_count,
             )
 
             assert validation.passed, (
-                f"Silver validation FAILED:\n" + "\n".join(
+                "Silver validation FAILED:\n" + "\n".join(
                     f"  - {c}" for c in validation.failed_checks
                 )
             )

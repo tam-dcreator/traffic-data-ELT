@@ -163,13 +163,35 @@ from traffic_data_elt.databricks.silver_writer import (
     write_silver,
 )
 
-# ── Parquet sizing inputs (optional; empty → writer defaults) ─────────────────
-# APPROX_TOTAL_ROWS drives the deterministic repartition merge backstop so the
-# ~860 tiny partitions coalesce into ~256 MB objects; 0 (default) relies on AQE
-# coalesce alone. APPROX_BYTES_PER_ROW sizes max_records_per_file; empty → the
-# writer's measured module default (~11 compressed bytes/row).
+# ── Parquet sizing inputs ─────────────────────────────────────────────────────
+# APPROX_TOTAL_ROWS drives the deterministic repartition MERGE so the many small
+# per-CSV partitions collapse into ~256 MB objects. It is REQUIRED for correct
+# sizing (AQE adaptive configs are LOCKED on Serverless and cannot be set, so
+# there is no AQE-coalesce fallback). If the widget/env is not set, we ESTIMATE
+# it from the extracted source CSV byte sizes rather than defaulting to 0 (which
+# would skip the sized merge). pNEUMA source is wide-format; empirically the
+# extracted archive is ~97.9 GB of CSV for ~1.66B frame rows → ~59 source bytes
+# per frame (measured on run r5f01c7dce6: 97,948,434,313 bytes / 1,657,948,131
+# rows). An earlier ~9 B/frame guess overshot the row estimate ~6.6x and made
+# 446 partitions of ~90 MB instead of ~68 of ~256 MB. The estimate only needs to
+# be within ~2x to pick a sane partition count; an explicit APPROX_TOTAL_ROWS
+# widget always overrides it (set it to 1657948131 to pin sizing exactly).
+_APPROX_SOURCE_BYTES_PER_FRAME = 59
+
 _approx_total_rows_param = _cfg("APPROX_TOTAL_ROWS", "")
-approx_total_rows = int(_approx_total_rows_param) if _approx_total_rows_param else 0
+if _approx_total_rows_param:
+    approx_total_rows = int(_approx_total_rows_param)
+    print(f"approx_total_rows:    {approx_total_rows:,} (from APPROX_TOTAL_ROWS)")
+else:
+    _total_source_bytes = sum(p.stat().st_size for p in archive.extracted_csv_paths)
+    approx_total_rows = _total_source_bytes // _APPROX_SOURCE_BYTES_PER_FRAME
+    print(
+        f"approx_total_rows:    {approx_total_rows:,} "
+        f"(estimated from {_total_source_bytes:,} source bytes "
+        f"/ ~{_APPROX_SOURCE_BYTES_PER_FRAME} B per frame; "
+        f"set APPROX_TOTAL_ROWS to override)"
+    )
+
 _approx_bytes_param = _cfg("APPROX_BYTES_PER_ROW", "")
 approx_bytes_per_row = (
     int(_approx_bytes_param) if _approx_bytes_param else _APPROX_COMPRESSED_BYTES_PER_ROW
@@ -263,6 +285,8 @@ print(f"  speed_over_count:     {validation.speed_over_count:,}")
 print(f"  coord_oob_count:      {validation.coord_oob_count:,}")
 print(f"  negative_speed_count: {validation.negative_speed_count:,}")
 print(f"  suspicious_row_count: {validation.suspicious_row_count:,}")
+print(f"  bad_vehicle_type_count: {validation.bad_vehicle_type_count:,}")
+print(f"  passing_split_path:   {validation.passing_split_path}  (Gold reads this)")
 print(f"  failed_split_path:    {validation.failed_split_path}")
 print(f"  diagnostics_split_path: {validation.diagnostics_split_path}")
 
@@ -296,7 +320,8 @@ archive.cleanup()
 print(f"✓ Temporary run directory removed: {archive.run_dir}")
 print(f"  Shared extraction retained: {archive.extract_dir}")
 print(f"  Persistent Bronze:  s3://{s3_bucket}/{bronze_key}")
-print(f"  Persistent Silver:  {silver_s3_path}")
+print(f"  Persistent Silver (passing, Gold reads): {validation.passing_split_path}")
+print(f"  Silver run container:                    {silver_s3_path}")
 
 # COMMAND ----------
 # MAGIC %md ## 6. Observability summary
