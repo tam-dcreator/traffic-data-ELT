@@ -19,7 +19,6 @@ from traffic_data_elt.extract.pneuma import (
     _BOUNDARY_MARKER,
     _TRACK_START,
     PneumaExtractor,
-    PneumaRecord,
     _boundary_candidates,
     _concat_lines,
     _parse_logical_text,
@@ -256,6 +255,21 @@ class TestExtractorNormalRow:
         assert records[0].track_id == 1
         assert records[0].timestamp_s == pytest.approx(0.0)
         assert records[1].timestamp_s == pytest.approx(0.04)
+
+    def test_parser_preserves_source_speed_without_conversion(self, tmp_path):
+        """The shared parser preserves the raw source speed values (no ÷3.6).
+
+        _two_frame_row uses avg_speed=9.77 (track-level) and per-frame speeds
+        4.9178 / 5.0000. These are the raw source values and must survive the
+        parser unchanged; conversion to m/s happens downstream (staging /
+        Silver), not in the parser.
+        """
+        records = list(PneumaExtractor(_write_csv(tmp_path, _two_frame_row(1))).extract())
+        assert records[0].avg_speed_ms == pytest.approx(9.77)
+        assert records[0].speed_ms == pytest.approx(4.9178)
+        assert records[1].speed_ms == pytest.approx(5.0000)
+        # Acceleration untouched (already m/s²).
+        assert records[0].lon_acc_ms2 == pytest.approx(0.0518)
 
     def test_multiple_tracks(self, tmp_path):
         body = _two_frame_row(1) + _two_frame_row(2)

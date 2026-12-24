@@ -10,6 +10,8 @@ Validates the Silver schema definition without requiring PySpark:
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import pytest
 
 from traffic_data_elt.databricks.schemas.silver_schema import (
@@ -22,14 +24,13 @@ from traffic_data_elt.databricks.schemas.silver_schema import (
     SPEED_MIN,
 )
 
-
 # ---------------------------------------------------------------------------
 # Field name contract
 # ---------------------------------------------------------------------------
 
 class TestSilverFieldNames:
     # All 11 PneumaRecord fields plus 2 provenance columns = 13 total.
-    _EXPECTED = [
+    _EXPECTED: ClassVar[list[str]] = [
         "source_file",
         "track_id",
         "vehicle_type",
@@ -91,17 +92,17 @@ class TestSilverNonNullableFields:
 
 class TestValidationBounds:
     def test_lat_range_is_athens_bbox(self):
-        assert LAT_MIN == pytest.approx(37.9)
-        assert LAT_MAX == pytest.approx(38.1)
+        assert pytest.approx(37.9) == LAT_MIN
+        assert pytest.approx(38.1) == LAT_MAX
         assert LAT_MIN < LAT_MAX
 
     def test_lon_range_is_athens_bbox(self):
-        assert LON_MIN == pytest.approx(23.6)
-        assert LON_MAX == pytest.approx(23.9)
+        assert pytest.approx(23.6) == LON_MIN
+        assert pytest.approx(23.9) == LON_MAX
         assert LON_MIN < LON_MAX
 
     def test_speed_min_is_zero(self):
-        assert SPEED_MIN == pytest.approx(0.0)
+        assert pytest.approx(0.0) == SPEED_MIN
 
     def test_bounds_are_positive_range(self):
         assert LAT_MAX - LAT_MIN > 0
