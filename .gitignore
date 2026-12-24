@@ -51,3 +51,6 @@ Thumbs.db
 .user.yml
 # Added by ggshield
 .cache_ggshield
+
+# Agent workflow run artifacts
+.agents/

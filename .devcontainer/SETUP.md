@@ -77,7 +77,7 @@ This preserves normal APT GPG verification and does not disable package signatur
 
 The Dev Container provides the following CLIs:
 
-- AWS CLI and Terraform — installed via Dev Container features in `devcontainer.json`.
+- AWS CLI and GitHub CLI — installed via Dev Container features in `devcontainer.json`.
 - Databricks CLI — installed in the `Dockerfile` from the official pinned GitHub
   release (`linux/amd64`), verified against its published SHA-256 checksum.
 - Neon CLI (`neon`) — installed in the `Dockerfile` from the official pinned

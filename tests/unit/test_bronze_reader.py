@@ -17,25 +17,28 @@ All S3 calls are mocked via unittest.mock.
 from __future__ import annotations
 
 import io
-import os
 import zipfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
 from traffic_data_elt.databricks.bronze_reader import (
+    EXTRACT_COMPLETE_MARKER,
     BronzeArchive,
     BronzeReaderError,
     _select_csv_members,
     _zip_filename_from_key,
     download_and_extract,
     drop_temp_volume,
+    extraction_dir,
+    extraction_is_valid,
     list_bronze_zip_members,
     make_run_dir,
+    read_extract_marker,
     uc_volume_path,
+    write_extract_marker,
 )
-
 
 # ---------------------------------------------------------------------------
 # _zip_filename_from_key
@@ -194,6 +197,88 @@ class TestMakeRunDir:
 
 
 # ---------------------------------------------------------------------------
+# extraction_dir / write/read_extract_marker / extraction_is_valid
+# ---------------------------------------------------------------------------
+
+class TestExtractionDir:
+    def test_archive_keyed_under_extracted(self, tmp_path):
+        result = extraction_dir(tmp_path, "bronze/pneuma/pneuma.zip")
+        assert result == tmp_path / "extracted" / "pneuma.zip"
+
+    def test_uses_basename_only(self, tmp_path):
+        result = extraction_dir(tmp_path, "a/b/c/archive.zip")
+        assert result.name == "archive.zip"
+        assert result.parent == tmp_path / "extracted"
+
+    def test_not_run_keyed(self, tmp_path):
+        result = extraction_dir(tmp_path, "bronze/x.zip")
+        assert "runs" not in result.parts
+
+
+class TestExtractMarkerRoundTrip:
+    def test_write_then_read(self, tmp_path):
+        tmp_path.mkdir(exist_ok=True)
+        write_extract_marker(tmp_path, ["a/d1.csv", "d2.csv"])
+        count, names = read_extract_marker(tmp_path)
+        assert count == 2
+        assert names == ["d1.csv", "d2.csv"]
+
+    def test_marker_file_created(self, tmp_path):
+        write_extract_marker(tmp_path, ["d1.csv"])
+        assert (tmp_path / EXTRACT_COMPLETE_MARKER).exists()
+
+    def test_read_missing_returns_none(self, tmp_path):
+        assert read_extract_marker(tmp_path) is None
+
+    def test_read_empty_returns_none(self, tmp_path):
+        (tmp_path / EXTRACT_COMPLETE_MARKER).write_text("")
+        assert read_extract_marker(tmp_path) is None
+
+    def test_read_non_integer_count_returns_none(self, tmp_path):
+        (tmp_path / EXTRACT_COMPLETE_MARKER).write_text("notanumber\nd1.csv\n")
+        assert read_extract_marker(tmp_path) is None
+
+
+class TestExtractionIsValid:
+    def _seed(self, tmp_path, names, *, marker_count=None, sizes=None):
+        for i, name in enumerate(names):
+            size = 1 if sizes is None else sizes[i]
+            (tmp_path / name).write_text("x" * size if size else "")
+        if marker_count is None:
+            write_extract_marker(tmp_path, names)
+        else:
+            lines = [str(marker_count), *names]
+            (tmp_path / EXTRACT_COMPLETE_MARKER).write_text("\n".join(lines) + "\n")
+
+    def test_all_good(self, tmp_path):
+        self._seed(tmp_path, ["d1.csv", "d2.csv"])
+        assert extraction_is_valid(tmp_path, ["d1.csv", "d2.csv"]) is True
+
+    def test_missing_marker(self, tmp_path):
+        (tmp_path / "d1.csv").write_text("x")
+        assert extraction_is_valid(tmp_path, ["d1.csv"]) is False
+
+    def test_count_mismatch(self, tmp_path):
+        self._seed(tmp_path, ["d1.csv", "d2.csv"], marker_count=3)
+        assert extraction_is_valid(tmp_path, ["d1.csv", "d2.csv"]) is False
+
+    def test_missing_file(self, tmp_path):
+        write_extract_marker(tmp_path, ["d1.csv", "d2.csv"])
+        (tmp_path / "d1.csv").write_text("x")
+        # d2.csv absent
+        assert extraction_is_valid(tmp_path, ["d1.csv", "d2.csv"]) is False
+
+    def test_zero_byte_file(self, tmp_path):
+        self._seed(tmp_path, ["d1.csv", "d2.csv"], sizes=[5, 0])
+        assert extraction_is_valid(tmp_path, ["d1.csv", "d2.csv"]) is False
+
+    def test_matches_on_basename(self, tmp_path):
+        write_extract_marker(tmp_path, ["sub/d1.csv"])
+        (tmp_path / "d1.csv").write_text("x")
+        assert extraction_is_valid(tmp_path, ["sub/d1.csv"]) is True
+
+
+# ---------------------------------------------------------------------------
 # BronzeArchive.cleanup
 # ---------------------------------------------------------------------------
 
@@ -213,8 +298,8 @@ class TestBronzeArchiveCleanup:
             bronze_key="bronze/test/archive.zip",
             run_dir=run_dir,
             local_zip_path=zip_path,
-            extracted_csv_path=csv_path,
-            zip_member="data.csv",
+            extracted_csv_paths=[csv_path],
+            zip_members=["data.csv"],
         )
 
     def test_removes_both_files(self, tmp_path):
@@ -256,6 +341,15 @@ def _make_zip_bytes(member_name: str, content: str = "track_id;type\n1;Car\n") -
     return buf.getvalue()
 
 
+def _make_multi_csv_zip_bytes(*member_names: str) -> bytes:
+    """Build an in-memory ZIP containing several CSV members."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for i, name in enumerate(member_names):
+            zf.writestr(name, f"track_id;type\n{i};Car\n")
+    return buf.getvalue()
+
+
 class TestDownloadAndExtract:
     def test_happy_path(self, tmp_path):
         zip_bytes = _make_zip_bytes("pnemas.csv")
@@ -277,6 +371,46 @@ class TestDownloadAndExtract:
         assert archive.extracted_csv_path.exists()
         assert archive.extracted_csv_path.name == "pnemas.csv"
         assert not archive.is_cleaned_up
+
+    def test_extracts_all_csv_members(self, tmp_path):
+        """Every CSV in a multi-member archive is extracted (not just the first)."""
+        zip_bytes = _make_multi_csv_zip_bytes("d1.csv", "d2.csv", "d3.csv", "notes.txt")
+        mock_client = MagicMock()
+        mock_client.download_file.side_effect = (
+            lambda bucket, key, dest: Path(dest).write_bytes(zip_bytes)
+        )
+
+        archive = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/test/multi.zip",
+            tmp_dir=str(tmp_path),
+            s3_client=mock_client,
+        )
+
+        assert archive.csv_count == 3
+        assert sorted(archive.zip_members) == ["d1.csv", "d2.csv", "d3.csv"]
+        names = sorted(p.name for p in archive.extracted_csv_paths)
+        assert names == ["d1.csv", "d2.csv", "d3.csv"]
+        for p in archive.extracted_csv_paths:
+            assert p.exists()
+        # Backward-compatible single accessors still resolve to the first.
+        assert archive.extracted_csv_path == archive.extracted_csv_paths[0]
+
+    def test_duplicate_csv_basename_raises(self, tmp_path):
+        """Two members flattening to the same basename would clobber each other."""
+        zip_bytes = _make_multi_csv_zip_bytes("a/data.csv", "b/data.csv")
+        mock_client = MagicMock()
+        mock_client.download_file.side_effect = (
+            lambda bucket, key, dest: Path(dest).write_bytes(zip_bytes)
+        )
+
+        with pytest.raises(BronzeReaderError, match="duplicate CSV basename"):
+            download_and_extract(
+                bucket="b",
+                bronze_key="bronze/test/dupe.zip",
+                tmp_dir=str(tmp_path),
+                s3_client=mock_client,
+            )
 
     def test_download_failure_raises(self, tmp_path):
         from botocore.exceptions import ClientError
@@ -305,7 +439,7 @@ class TestDownloadAndExtract:
             lambda bucket, key, dest: Path(dest).write_bytes(zip_bytes)
         )
 
-        with pytest.raises(BronzeReaderError, match="no .csv members"):
+        with pytest.raises(BronzeReaderError, match=r"no \.csv members"):
             download_and_extract(
                 bucket="b",
                 bronze_key="bronze/no-csv.zip",
@@ -396,10 +530,180 @@ class TestDownloadAndExtract:
         )
 
         assert archive.local_zip_path.parent.name == "source"
-        assert archive.extracted_csv_path.parent.name == "extracted"
+        # FEAT-003: extraction now targets the stable archive-keyed directory
+        # extracted/<archive>/ rather than runs/<run_id>/extracted/.
+        assert archive.extracted_csv_path.parent.name == "pnemas-sample.zip"
+        assert archive.extracted_csv_path.parent.parent.name == "extracted"
         assert "test-run-001" in str(archive.run_dir)
         assert archive.extracted_csv_path.name == "pnemas.csv"
         assert archive.extracted_csv_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# download_and_extract — persist & reuse (FEAT-003)
+# ---------------------------------------------------------------------------
+
+
+class TestExtractionReuse:
+    def _copy_fn(self, zip_bytes):
+        def _copy(bucket, key, dest):
+            Path(dest).write_bytes(zip_bytes)
+        return _copy
+
+    def test_fresh_extraction_targets_archive_keyed_dir(self, tmp_path):
+        zip_bytes = _make_multi_csv_zip_bytes("d1.csv", "d2.csv")
+        archive = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/pneuma/pneuma.zip",
+            volume_base_path=str(tmp_path),
+            run_id="r1",
+            copy_fn=self._copy_fn(zip_bytes),
+        )
+        assert archive.extract_dir == tmp_path / "extracted" / "pneuma.zip"
+        # Not under runs/<run_id>/.
+        assert "runs" not in archive.extract_dir.parts
+        for p in archive.extracted_csv_paths:
+            assert p.parent == archive.extract_dir
+
+    def test_fresh_writes_marker_with_count_and_names(self, tmp_path):
+        zip_bytes = _make_multi_csv_zip_bytes("d1.csv", "d2.csv", "notes.txt")
+        archive = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/pneuma/pneuma.zip",
+            volume_base_path=str(tmp_path),
+            run_id="r1",
+            copy_fn=self._copy_fn(zip_bytes),
+        )
+        assert archive.reused_extraction is False
+        marker = archive.extract_dir / EXTRACT_COMPLETE_MARKER
+        assert marker.exists()
+        count, names = read_extract_marker(archive.extract_dir)
+        assert count == 2
+        assert sorted(names) == ["d1.csv", "d2.csv"]
+
+    def test_second_call_with_valid_marker_skips_extraction(self, tmp_path):
+        zip_bytes = _make_multi_csv_zip_bytes("d1.csv", "d2.csv")
+        copy = self._copy_fn(zip_bytes)
+
+        first = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/pneuma/pneuma.zip",
+            volume_base_path=str(tmp_path),
+            run_id="r1",
+            copy_fn=copy,
+        )
+        assert first.reused_extraction is False
+
+        # Mutate an extracted CSV; a reuse must NOT overwrite it.
+        sentinel = "REUSED-NOT-OVERWRITTEN\n"
+        first.extracted_csv_paths[0].write_text(sentinel)
+
+        second = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/pneuma/pneuma.zip",
+            volume_base_path=str(tmp_path),
+            run_id="r2",
+            copy_fn=copy,
+        )
+        assert second.reused_extraction is True
+        # Same paths returned, in the same order.
+        assert [p.name for p in second.extracted_csv_paths] == [
+            p.name for p in first.extracted_csv_paths
+        ]
+        assert second.extract_dir == first.extract_dir
+        # The mutated file was preserved (no re-extraction occurred).
+        assert second.extracted_csv_paths[0].read_text() == sentinel
+
+    def test_missing_marker_re_extracts(self, tmp_path):
+        zip_bytes = _make_multi_csv_zip_bytes("d1.csv", "d2.csv")
+        copy = self._copy_fn(zip_bytes)
+        first = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/pneuma/pneuma.zip",
+            volume_base_path=str(tmp_path),
+            run_id="r1",
+            copy_fn=copy,
+        )
+        # Remove the marker — the extraction is no longer "proven complete".
+        (first.extract_dir / EXTRACT_COMPLETE_MARKER).unlink()
+
+        second = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/pneuma/pneuma.zip",
+            volume_base_path=str(tmp_path),
+            run_id="r2",
+            copy_fn=copy,
+        )
+        assert second.reused_extraction is False
+        assert (second.extract_dir / EXTRACT_COMPLETE_MARKER).exists()
+
+    def test_wrong_count_discards_stale_and_re_extracts(self, tmp_path):
+        zip_bytes = _make_multi_csv_zip_bytes("d1.csv", "d2.csv")
+        copy = self._copy_fn(zip_bytes)
+        first = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/pneuma/pneuma.zip",
+            volume_base_path=str(tmp_path),
+            run_id="r1",
+            copy_fn=copy,
+        )
+        # Delete one CSV so marker count (2) != files present — invalid.
+        (first.extract_dir / "d2.csv").unlink()
+        # Leave a stray file to prove the stale dir is wiped before re-extract.
+        stray = first.extract_dir / "stray.txt"
+        stray.write_text("stale")
+
+        second = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/pneuma/pneuma.zip",
+            volume_base_path=str(tmp_path),
+            run_id="r2",
+            copy_fn=copy,
+        )
+        assert second.reused_extraction is False
+        assert not stray.exists()  # stale dir was rmtree'd
+        assert (second.extract_dir / "d1.csv").exists()
+        assert (second.extract_dir / "d2.csv").exists()
+
+    def test_zero_byte_extracted_file_re_extracts(self, tmp_path):
+        zip_bytes = _make_multi_csv_zip_bytes("d1.csv", "d2.csv")
+        copy = self._copy_fn(zip_bytes)
+        first = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/pneuma/pneuma.zip",
+            volume_base_path=str(tmp_path),
+            run_id="r1",
+            copy_fn=copy,
+        )
+        # Truncate one CSV to zero bytes — invalid extraction.
+        first.extracted_csv_paths[1].write_text("")
+
+        second = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/pneuma/pneuma.zip",
+            volume_base_path=str(tmp_path),
+            run_id="r2",
+            copy_fn=copy,
+        )
+        assert second.reused_extraction is False
+        assert second.extracted_csv_paths[1].stat().st_size > 0
+
+    def test_cleanup_retains_shared_extraction(self, tmp_path):
+        zip_bytes = _make_multi_csv_zip_bytes("d1.csv", "d2.csv")
+        archive = download_and_extract(
+            bucket="b",
+            bronze_key="bronze/pneuma/pneuma.zip",
+            volume_base_path=str(tmp_path),
+            run_id="r1",
+            copy_fn=self._copy_fn(zip_bytes),
+        )
+        archive.cleanup()
+        # ZIP removed; shared extraction retained for rerun reuse.
+        assert not archive.local_zip_path.exists()
+        for p in archive.extracted_csv_paths:
+            assert p.exists()
+        assert (archive.extract_dir / EXTRACT_COMPLETE_MARKER).exists()
+        assert archive.is_cleaned_up
 
 
 # ---------------------------------------------------------------------------
