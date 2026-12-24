@@ -343,6 +343,37 @@ def read_extract_marker(extract_dir: Path) -> tuple[int, list[str]] | None:
     return count, names
 
 
+def extraction_self_valid(extract_dir: Path) -> list[str] | None:
+    """Validate an extraction against ITS OWN marker, without the source ZIP.
+
+    Used to decide — *before* downloading the ~15 GB Bronze ZIP — whether a
+    prior rerun already produced a complete, valid extraction. Returns the list
+    of extracted CSV basenames (in marker order) when the extraction is
+    self-consistent: the marker is present and parseable, its count matches the
+    number of recorded names, and every recorded CSV exists and is non-empty.
+    Returns ``None`` otherwise, in which case the caller must download the ZIP
+    and extract (the ZIP remains the authoritative member list).
+
+    This is intentionally weaker than :func:`extraction_is_valid` (which also
+    cross-checks against the archive's actual members) because the whole point
+    is to avoid touching the archive on a clean rerun. The marker is only
+    written after a fully successful extraction, so trusting it here is safe;
+    any mismatch with the real archive would have required the archive to change
+    between runs, which also invalidates the shared v2_temp reuse assumption.
+    """
+    marker = read_extract_marker(extract_dir)
+    if marker is None:
+        return None
+    count, names = marker
+    if not names or count != len(names):
+        return None
+    for name in names:
+        csv_path = extract_dir / name
+        if not csv_path.exists() or csv_path.stat().st_size == 0:
+            return None
+    return names
+
+
 def extraction_is_valid(extract_dir: Path, expected_members: list[str]) -> bool:
     """Return True when *extract_dir* holds a proven-complete extraction.
 
@@ -485,6 +516,34 @@ def download_and_extract(
         run_dir = make_run_dir(vol_root, run_id=run_id)
         source_dir = run_dir / "source"
         extract_target = extraction_dir(vol_root, bronze_key)
+
+        # ── Early reuse: skip the ~15 GB ZIP DOWNLOAD too, not just extraction ─
+        # If a prior rerun already produced a complete, self-consistent
+        # extraction (validated against its own _EXTRACT_COMPLETE marker — no
+        # archive needed), return it WITHOUT downloading the Bronze ZIP at all.
+        # This is the common rerun case (v2_temp survives only when a prior run
+        # did not fully succeed), so re-downloading 14.68 GB every retry is pure
+        # waste. The nominal local_zip_path is recorded for the result object
+        # but is never fetched; cleanup() guards on existence so its absence is
+        # harmless.
+        reused_names = extraction_self_valid(extract_target)
+        if reused_names is not None:
+            extracted_csv_paths = [extract_target / name for name in reused_names]
+            log.info(
+                "REUSED prior extraction WITHOUT ZIP download: %d members from %s",
+                len(extracted_csv_paths),
+                extract_target,
+            )
+            return BronzeArchive(
+                bucket=bucket,
+                bronze_key=bronze_key,
+                run_dir=run_dir,
+                local_zip_path=source_dir / _zip_filename_from_key(bronze_key),
+                extracted_csv_paths=extracted_csv_paths,
+                zip_members=list(reused_names),
+                extract_dir=extract_target,
+                reused_extraction=True,
+            )
 
     # ── Resolve copy mechanism ───────────────────────────────────────────────
     if copy_fn is None:
