@@ -30,9 +30,13 @@ file_name = "pnemas.csv"
 bronze_zip_name = "pnemas-sample.zip"
 
 [layer_suffix]
-# Logical suffix used by the INTEGRATION FIXTURE only to isolate test data from
-# production data within a bucket. Production runtime does NOT default to this;
-# it requires an explicit input path / prefix. Stage: all layers (test runs).
+# Environment segment used by the INTEGRATION FIXTURE only to isolate test data
+# from production data within a bucket. It is passed as `env="test"` to the
+# AwsConfig key builders, which insert it BETWEEN the layer prefix and the data
+# prefix — e.g. silver/test/pneuma/trajectories. This makes test output a
+# SIBLING of the production leaf (silver/pneuma/trajectories), never a child, so
+# a recursive production read can never glob the test subtree. Production runtime
+# does NOT default to this; it uses the plain production roots (no env segment).
 
 test = "test"
 

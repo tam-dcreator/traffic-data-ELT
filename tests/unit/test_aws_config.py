@@ -135,3 +135,106 @@ class TestCanonicalRoots:
     def test_no_test_segment_in_production_roots(self, cfg):
         for root in (cfg.bronze_root(), cfg.silver_root(), cfg.gold_root()):
             assert "/test/" not in root and not root.endswith("/test")
+
+
+class TestTestProdPathIsolation:
+    """The env='test' segment must produce SIBLING roots, never children of
+    the production leaf — so a recursive production read cannot glob test data.
+    """
+
+    @pytest.fixture
+    def cfg(self):
+        return AwsConfig(region="us-east-2", bucket="traffic-data-v2-use2")
+
+    def test_silver_test_is_sibling_not_child(self, cfg):
+        prod = cfg.silver_root()
+        test = cfg.silver_root(env="test")
+        assert test == "s3://traffic-data-v2-use2/silver/test/pneuma/trajectories"
+        # The test root must NOT live beneath the production root.
+        assert not test.startswith(prod + "/")
+        # And the production root must NOT live beneath the test root.
+        assert not prod.startswith(test + "/")
+
+    def test_gold_test_is_sibling_not_child(self, cfg):
+        prod = cfg.gold_root()
+        test = cfg.gold_root(env="test")
+        assert test == (
+            "s3://traffic-data-v2-use2/gold/test/pneuma/trajectory_summary"
+        )
+        assert not test.startswith(prod + "/")
+        assert not prod.startswith(test + "/")
+
+    def test_bronze_test_is_sibling(self, cfg):
+        assert cfg.bronze_key("x.zip", env="test") == "bronze/test/pneuma/x.zip"
+
+    def test_env_none_is_production_path(self, cfg):
+        assert cfg.silver_key(env=None) == "silver/pneuma/trajectories"
+        assert cfg.gold_key(env=None) == "gold/pneuma/trajectory_summary"
+
+    def test_prod_recursive_read_cannot_reach_test_prefix(self, cfg):
+        """A prefix-based (recursive) read of the prod key must not match test."""
+        prod_prefix = cfg.silver_key() + "/"
+        test_key = cfg.silver_key(env="test")
+        assert not test_key.startswith(prod_prefix)
+
+
+class TestSilverRunPrefixes:
+    """Run-versioned Silver prefixes and the _CURRENT control object.
+
+    Each run writes under ``silver/[env/]pneuma/trajectories/runs/<run_id>/``;
+    ``_CURRENT`` is a sibling of ``runs/``, not inside it. Test/prod runs are
+    siblings, never overlapping, so a recursive read of one can never glob the
+    other (or the control object).
+    """
+
+    @pytest.fixture
+    def cfg(self):
+        return AwsConfig(region="us-east-2", bucket="traffic-data-v2-use2")
+
+    def test_silver_run_root_is_under_data_leaf(self, cfg):
+        assert cfg.silver_run_root("r1") == (
+            "s3://traffic-data-v2-use2/silver/pneuma/trajectories/runs/r1"
+        )
+
+    def test_current_key_is_sibling_of_runs_not_inside(self, cfg):
+        current = cfg.silver_current_key()
+        runs = cfg.silver_key("runs")
+        assert current == "silver/pneuma/trajectories/_CURRENT"
+        assert not current.startswith(runs + "/")
+
+    def test_current_uri(self, cfg):
+        assert cfg.silver_current_uri() == (
+            "s3://traffic-data-v2-use2/silver/pneuma/trajectories/_CURRENT"
+        )
+
+    def test_run_prefix_cannot_overlap_parent_root(self, cfg):
+        root = cfg.silver_root()
+        run = cfg.silver_run_root("r1")
+        assert run.startswith(root + "/runs/")
+        # The run prefix is strictly below the data root, never equal to it.
+        assert run != root
+
+    def test_test_and_prod_runs_are_siblings(self, cfg):
+        prod_run = cfg.silver_run_root("r1")
+        test_run = cfg.silver_run_root("r1", env="test")
+        assert prod_run == "s3://traffic-data-v2-use2/silver/pneuma/trajectories/runs/r1"
+        assert test_run == (
+            "s3://traffic-data-v2-use2/silver/test/pneuma/trajectories/runs/r1"
+        )
+        # Neither run path is a prefix of the other (different env branches).
+        assert not prod_run.startswith(test_run + "/")
+        assert not test_run.startswith(prod_run + "/")
+
+    def test_runs_listing_does_not_include_current(self, cfg):
+        runs_prefix = cfg.silver_key("runs") + "/"
+        current = cfg.silver_current_key()
+        # _CURRENT lives beside runs/, not under it → an S3 list of runs/ can't
+        # reach the control object (it is not a CommonPrefix under runs/).
+        assert not current.startswith(runs_prefix)
+
+    def test_distinct_run_ids_are_distinct_prefixes(self, cfg):
+        assert cfg.silver_run_root("rA") != cfg.silver_run_root("rB")
+
+    def test_run_key_requires_run_id(self, cfg):
+        with pytest.raises(ValueError):
+            cfg.silver_run_key("")

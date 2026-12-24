@@ -330,6 +330,10 @@ def traffic_data_v2_production() -> None:
         aws = AwsConfig.from_env()
         silver_run_id = "r" + uuid.uuid4().hex[:10]
         silver_run_path = aws.silver_run_root(silver_run_id)
+        # The run root is a container; the authoritative passing dataset Gold
+        # reads is the _passing/ child. write_silver stages the full parse under
+        # _all/ and validate_silver writes _passing/ / _failed/ / _diagnostics/.
+        silver_passing_path = aws.silver_passing_root(silver_run_id)
         params = pp.silver_job_params(
             cfg["wheel_path"], cfg["bucket"], cfg["bronze_key"], silver_run_path,
             uc_catalog=UC_CATALOG, uc_schema=UC_SCHEMA, uc_volume=UC_VOLUME,
@@ -344,7 +348,8 @@ def traffic_data_v2_production() -> None:
         # and the Silver invariants; a failure raises → this task fails → Gold
         # never runs and _CURRENT is never written.
         return {**cfg, "silver_run_id": silver_run_id,
-                "silver_run_path": silver_run_path}
+                "silver_run_path": silver_run_path,
+                "silver_passing_path": silver_passing_path}
 
     @task(task_id="validate_silver")
     def validate_silver(cfg: dict) -> dict:
@@ -362,14 +367,16 @@ def traffic_data_v2_production() -> None:
         import boto3
 
         aws = AwsConfig.from_env()
-        run_path = cfg["silver_run_path"]
-        metrics = _read_parquet_metrics(aws, run_path)
+        # Read the authoritative PASSING child, not the run root (the root is a
+        # container of _passing/ / _failed/ / _diagnostics/ / _all children).
+        passing_path = cfg["silver_passing_path"]
+        metrics = _read_parquet_metrics(aws, passing_path)
         if metrics["row_count"] <= 0:
-            raise AirflowException(f"Silver run {run_path} row_count must be > 0.")
+            raise AirflowException(f"Silver passing dataset {passing_path} row_count must be > 0.")
         if not metrics["has_source_file"]:
             raise AirflowException(
-                f"Silver run {run_path} is missing the source_file column — "
-                f"not a valid Silver trajectories dataset."
+                f"Silver passing dataset {passing_path} is missing the source_file "
+                f"column — not a valid Silver trajectories dataset."
             )
         # Promote: point _CURRENT at this validated run. Old _CURRENT (previous
         # success) is overwritten; the previous run prefix is retained until
@@ -377,18 +384,19 @@ def traffic_data_v2_production() -> None:
         pp.write_silver_current(aws, cfg["silver_run_id"],
                                 s3_client=boto3.client("s3", region_name=aws.region))
         log.info(
-            "Silver run promoted: run_id=%s path=%s rows=%d",
-            cfg["silver_run_id"], run_path, metrics["row_count"],
+            "Silver run promoted: run_id=%s passing_path=%s rows=%d",
+            cfg["silver_run_id"], passing_path, metrics["row_count"],
         )
         return {**cfg, "silver_rows": metrics["row_count"]}
 
     # ── Gold ────────────────────────────────────────────────────────────────────
     @task(task_id="run_full_gold")
     def run_full_gold(cfg: dict) -> dict:
-        # Gold reads EXACTLY the validated Silver run prefix, never the parent
-        # .../trajectories/ directory, so partial/previous runs and the _CURRENT
-        # control object can never be swept into a Gold read.
-        params = pp.gold_job_params(cfg["wheel_path"], cfg["silver_run_path"], cfg["gold_root"])
+        # Gold reads EXACTLY the validated Silver _passing/ child, never the run
+        # root (a container) nor the parent .../trajectories/ directory — so
+        # partial/previous runs, the _all/ staging, _failed/, _diagnostics/, and
+        # the _CURRENT control object can never be swept into a Gold read.
+        params = pp.gold_job_params(cfg["wheel_path"], cfg["silver_passing_path"], cfg["gold_root"])
         run_id = pp.submit_notebook_job(
             DATABRICKS_PROFILE, "v2-prod-gold", GOLD_NOTEBOOK, params
         )
