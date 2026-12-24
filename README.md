@@ -438,7 +438,7 @@ committed).
 - GitGuardian / ggshield scans staged changes via pre-commit hook
 - GitHub Actions runs ggshield on push (`.github/workflows/security.yml`) and a
   Ruff-lint + full pytest quality gate (`.github/workflows/ci.yml`)
-- No credentials in Dockerfiles, Compose files, DAGs, or dbt profiles
+- No credentials in Dockerfiles, Compose files, DAGs, or dbt profile
 - Database ports are exposed only for local development convenience
 
 ## Python Setup
