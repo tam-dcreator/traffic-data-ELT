@@ -38,6 +38,7 @@ models:
                   - bus
                   - medium vehicle
                   - heavy vehicle
+                  - bicycle
 
       - name: lat
         description: Latitude (decimal degrees, WGS84, 6 d.p.).
