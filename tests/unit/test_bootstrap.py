@@ -61,8 +61,10 @@ class TestParseVolumePath:
 
 class TestVersionedWheelName:
     def test_name(self):
+        # SHA goes in the PEP 427 build-tag slot, prefixed with 0_ so it starts
+        # with a digit (a bare SHA would make pip reject the filename).
         assert b.versioned_wheel_name("0.1.0", "abc1234") == (
-            "traffic_data_elt-0.1.0-abc1234-py3-none-any.whl")
+            "traffic_data_elt-0.1.0-0_abc1234-py3-none-any.whl")
 
     def test_nogit_when_sha_empty(self):
         assert "nogit" in b.versioned_wheel_name("0.1.0", "")
@@ -70,6 +72,25 @@ class TestVersionedWheelName:
     def test_requires_version(self):
         with pytest.raises(ValueError):
             b.versioned_wheel_name("", "abc")
+
+    def test_filename_is_pep427_valid(self):
+        """pip must accept the generated wheel filename.
+
+        Regression: a SHA that starts with a letter (e.g. "ca10ffb") in the
+        build-tag position without the numeric prefix produced
+        "...-0.1.0-ca10ffb-py3-none-any.whl", which pip rejects as "not a valid
+        wheel filename". The build tag must start with a digit.
+        """
+        from packaging.utils import parse_wheel_filename
+
+        for sha in ("ca10ffb", "abc1234", "deadbee", ""):
+            name = b.versioned_wheel_name("0.1.0", sha)
+            # Must parse without raising (InvalidWheelFilename otherwise).
+            dist, ver, build, _tags = parse_wheel_filename(name)
+            assert str(dist) == "traffic-data-elt"
+            assert str(ver) == "0.1.0"
+            # Build tag is present and starts with a digit.
+            assert build and str(build[0]).isdigit()
 
 
 # ── resolve_git_sha ─────────────────────────────────────────────────────────────
@@ -82,6 +103,79 @@ class TestResolveGitSha:
     def test_failure_returns_nogit(self):
         r = FakeRunner(default=CommandResult(1, "", "fatal"))
         assert b.resolve_git_sha("/repo", runner=r) == "nogit"
+
+
+# ── resolve_wheel_identity (clean SHA vs dirty SHA+content fingerprint) ──────
+
+class TestResolveWheelIdentity:
+    """A wheel built from changed working-tree code must NOT reuse the committed-SHA wheel."""
+
+    @staticmethod
+    def _make_repo(tmp_path, src_files=None):
+        (tmp_path / "pyproject.toml").write_text('[project]\nname = "traffic-data-elt"\n')
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "__init__.py").write_text("")
+        for name, body in (src_files or {}).items():
+            (tmp_path / "src" / name).write_text(body)
+        return tmp_path
+
+    def _runner(self, sha, dirty):
+        return FakeRunner(responses={
+            "rev-parse": CommandResult(0, sha + "\n", ""),
+            "status --porcelain": CommandResult(
+                0, " M src/x.py\n" if dirty else "", ""),
+        })
+
+    def test_clean_tree_returns_bare_sha(self, tmp_path):
+        self._make_repo(tmp_path)
+        r = self._runner("ca10ffb", False)
+        assert b.resolve_wheel_identity(tmp_path, runner=r) == "ca10ffb"
+
+    def test_dirty_tree_appends_content_fingerprint(self, tmp_path):
+        self._make_repo(tmp_path, src_files={"m.py": "a = 1\n"})
+        ident = b.resolve_wheel_identity(tmp_path, runner=self._runner("ca10ffb", True))
+        assert ident.startswith("ca10ffbd"), ident  # sha + 'd' + fingerprint
+        assert ident != "ca10ffb"
+
+    def test_content_change_changes_identity(self, tmp_path):
+        repo = self._make_repo(tmp_path, src_files={"m.py": "a = 1\n"})
+        r = self._runner("ca10ffb", True)
+        ident1 = b.resolve_wheel_identity(repo, runner=r)
+        (repo / "src" / "m.py").write_text("a = 2\n")  # change source content
+        ident2 = b.resolve_wheel_identity(repo, runner=r)
+        assert ident1 != ident2, "changed source must change the wheel identity"
+
+    def test_untracked_new_module_changes_identity(self, tmp_path):
+        repo = self._make_repo(tmp_path)
+        r = self._runner("ca10ffb", True)
+        ident1 = b.resolve_wheel_identity(repo, runner=r)
+        (repo / "src" / "new_module.py").write_text("def f():\n    return 1\n")
+        ident2 = b.resolve_wheel_identity(repo, runner=r)
+        assert ident1 != ident2, "a newly added source module must change the identity"
+
+    def test_git_unavailable_treated_as_dirty(self, tmp_path):
+        self._make_repo(tmp_path)
+        # git rev-parse AND status both fail → nogit + dirty (content hash).
+        r = FakeRunner(default=CommandResult(1, "", "fatal: not a git repo"))
+        ident = b.resolve_wheel_identity(tmp_path, runner=r)
+        assert ident.startswith("nogitd"), ident
+        assert ident != "nogit"
+
+    def test_dirty_identity_is_pep427_valid(self):
+        from packaging.utils import parse_wheel_filename
+        ident = "ca10ffbd7e3a1b2c9"  # sha + 'd' + 10-hex content fingerprint
+        name = b.versioned_wheel_name("0.1.0", ident)
+        _dist, _ver, build, _tags = parse_wheel_filename(name)
+        assert build and str(build[0]).isdigit()
+
+    def test_dirty_identity_never_equals_clean_name(self, tmp_path):
+        """The dirty wheel name differs from the committed-SHA wheel name, so
+        ``wheel_exists`` cannot match the older artifact → no stale reuse."""
+        self._make_repo(tmp_path, src_files={"m.py": "a = 1\n"})
+        ident = b.resolve_wheel_identity(tmp_path, runner=self._runner("ca10ffb", True))
+        clean_name = b.versioned_wheel_name("0.1.0", "ca10ffb")
+        dirty_name = b.versioned_wheel_name("0.1.0", ident)
+        assert dirty_name != clean_name
 
 
 # ── ensure_artifact_volume ──────────────────────────────────────────────────────
