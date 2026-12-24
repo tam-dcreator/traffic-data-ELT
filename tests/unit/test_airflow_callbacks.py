@@ -60,7 +60,11 @@ class TestOnTaskFailure:
 
     def test_does_not_raise_when_context_is_missing_keys(self) -> None:
         """Callback handles missing optional keys."""
-        context = {"task_instance": SimpleNamespace(dag_id="x", task_id="y", run_id="z", try_number=1)}
+        context = {
+            "task_instance": SimpleNamespace(
+                dag_id="x", task_id="y", run_id="z", try_number=1
+            )
+        }
         # No 'exception', no 'logical_date', no 'log_url' on ti
         on_task_failure(context)
 

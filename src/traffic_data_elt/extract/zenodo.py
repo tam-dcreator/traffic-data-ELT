@@ -23,8 +23,9 @@ Design
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from types import TracebackType
-from typing import IO, Iterator, Mapping, Self
+from typing import IO, Self
 from urllib.parse import urlparse
 
 import requests
@@ -51,7 +52,7 @@ def _safe_url(url: str) -> str:
         parsed = urlparse(url)
         host = parsed.hostname or ""
         return f"{parsed.scheme}://{host}{parsed.path}"
-    except Exception:
+    except Exception:  # noqa: BLE001 - log-safety helper must never raise
         return "<unparseable-url>"
 
 

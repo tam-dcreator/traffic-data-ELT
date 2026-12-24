@@ -472,7 +472,8 @@ def _retry_sleep_seconds(attempt: int, retry_after: float | None) -> float:
     the computed backoff.
     """
     base = min(2 ** (attempt - 1), 30)
-    jittered = random.uniform(0, base)
+    # Retry backoff jitter — not a security context, so the fast PRNG is fine.
+    jittered = random.uniform(0, base)  # noqa: S311
     if retry_after is not None and retry_after > jittered:
         return retry_after
     return jittered

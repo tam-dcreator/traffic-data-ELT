@@ -22,9 +22,9 @@ import datetime
 import hashlib
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import asdict
 from pathlib import Path
-from typing import Iterator
 
 import psycopg
 
@@ -318,7 +318,8 @@ class RawLoader:
         duration_s: float,
     ) -> None:
         # Use autocommit for the audit write so it is committed regardless of
-        # whether the data load transaction was rolled back.
+        # whether the data load transaction was rolled back. Restore the prior
+        # autocommit state afterwards so the caller's connection is unchanged.
         old_autocommit = conn.autocommit
         conn.autocommit = True
         try:
@@ -353,4 +354,5 @@ class RawLoader:
         except psycopg.Error as exc:
             log.error("failed to write audit record for %s: %s", source_file, exc)
             raise
-        
+        finally:
+            conn.autocommit = old_autocommit
