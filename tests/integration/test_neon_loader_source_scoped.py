@@ -55,7 +55,7 @@ def _ensure_pyspark_functions_col() -> None:
         sys.modules["pyspark"] = pyspark
         sys.modules["pyspark.sql"] = pyspark_sql
     try:
-        from pyspark.sql import functions as _f  # noqa: PLC0415
+        from pyspark.sql import functions as _f
         if not hasattr(_f, "col"):
             _f.col = lambda name: name
     except ModuleNotFoundError:
@@ -122,10 +122,10 @@ class _FakeGoldDF:
     def __init__(self, rows: list[dict]):
         self._rows = rows
 
-    def select(self, *cols):  # noqa: ARG002 - column identity handled by rows
+    def select(self, *cols):
         return self
 
-    def toLocalIterator(self):  # noqa: N802 - Spark API name
+    def toLocalIterator(self):
         for r in self._rows:
             yield _FakeRow(r)
 
@@ -197,8 +197,13 @@ def test_replace_sources_preserves_unrelated_sources(clean_schema):
 
     # ── Initial load: source_A (2 rows) + source_B (3 rows) ──────────────────
     initial = _FakeGoldDF(
-        [_traj("source_A.csv", 1), _traj("source_A.csv", 2)]
-        + [_traj("source_B.csv", 1), _traj("source_B.csv", 2), _traj("source_B.csv", 3)]
+        [
+            _traj("source_A.csv", 1),
+            _traj("source_A.csv", 2),
+            _traj("source_B.csv", 1),
+            _traj("source_B.csv", 2),
+            _traj("source_B.csv", 3),
+        ]
     )
     r0 = load_gold_to_neon(initial, dict(_CONNINFO), run_id="rinit", schema=schema)
     assert r0.status == "success"

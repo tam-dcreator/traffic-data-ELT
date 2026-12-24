@@ -202,16 +202,17 @@ print("✓ Gold → Neon serving load complete")
 # MAGIC
 # MAGIC Only runs after a **successful** Neon load and only when
 # MAGIC `DROP_TEMP_VOLUME_ON_SUCCESS=true`. Intended for a clean-slate
-# MAGIC end-to-end rebuild — it removes the whole `v2_temp` UC volume, which the
-# MAGIC Silver job would then need recreated (see
-# MAGIC `v2_cloud/databricks/setup/create_uc_volume.sql`). The persistent wheel
-# MAGIC artifact volume (`v2_artifacts`) is never touched here.
+# MAGIC end-to-end rebuild — it removes the whole `v2_temp` UC volume. The DAG
+# MAGIC bootstrap step (`ensure_temp_volume` in
+# MAGIC `traffic_data_elt.databricks.bootstrap`) recreates it automatically
+# MAGIC before the next Silver run, so no manual SQL is needed. The persistent
+# MAGIC wheel artifact volume (`v2_artifacts`) is never touched here.
 
 # COMMAND ----------
 
 if drop_temp_volume:
     # Reusable packaged teardown — identical call an Airflow DAG would make.
-    from traffic_data_elt.databricks.bronze_reader import drop_temp_volume as _drop_temp_volume
+    from traffic_data_elt.databricks.uc_volumes import drop_temp_volume as _drop_temp_volume
 
     _temp_fqn = _drop_temp_volume(
         spark,
@@ -228,15 +229,9 @@ else:
 
 # COMMAND ----------
 
-from traffic_data_elt.databricks.neon_loader import (
-    bytes_per_trajectory,
-    measure_storage,
-    project_full_storage,
-)
+from traffic_data_elt.databricks.neon_loader import measure_storage
 
 storage = measure_storage(conninfo)
-bpt = bytes_per_trajectory(storage["total_bytes"], result.published_row_count)
-proj_500k = project_full_storage(storage["total_bytes"], result.published_row_count, 500_000)
 
 
 def _mb(n: int) -> str:
@@ -244,17 +239,12 @@ def _mb(n: int) -> str:
 
 
 print("=" * 60)
-print("NEON SERVING STORAGE (measured)")
+print("NEON SERVING STORAGE (measured, actual pg_*_size)")
 print("=" * 60)
 print(f"  table_bytes:       {storage['table_bytes']:,} ({_mb(storage['table_bytes'])})")
 print(f"  index_bytes:       {storage['index_bytes']:,} ({_mb(storage['index_bytes'])})")
 print(f"  total_bytes:       {storage['total_bytes']:,} ({_mb(storage['total_bytes'])})")
 print(f"  database_bytes:    {storage['database_bytes']:,} ({_mb(storage['database_bytes'])})")
-print(f"  bytes/trajectory:  {bpt:,.1f}")
-print("-" * 60)
-print("  PROJECTION @ 500,000 trajectories (linear from current data):")
-print(f"    ~{proj_500k:,} bytes  ({_mb(proj_500k)})")
-print("    design target: <= 300–350 MB total serving footprint")
 print("=" * 60)
 
 # COMMAND ----------

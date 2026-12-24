@@ -90,7 +90,7 @@ def _host_matches(configured: str, endpoint_host: str) -> bool:
     """
     def _ep_id(host: str) -> str:
         label = host.split(".", 1)[0]
-        return label[:-len("-pooler")] if label.endswith("-pooler") else label
+        return label.removesuffix("-pooler")
     return _ep_id(configured) == _ep_id(endpoint_host)
 
 
@@ -122,7 +122,7 @@ def main() -> int:
     try:
         branches = _neon_api(f"/projects/{project_id}/branches", api_key).get("branches", [])
         endpoints = _neon_api(f"/projects/{project_id}/endpoints", api_key).get("endpoints", [])
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         print(f"FAIL: control-plane query error: {exc}", file=sys.stderr)
         return 1
 

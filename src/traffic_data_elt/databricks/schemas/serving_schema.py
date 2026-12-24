@@ -184,7 +184,10 @@ def validation_queries(qualified_table: str) -> dict[str, str]:
     grain = ", ".join(SERVING_GRAIN_KEYS)
     return {
         "row_count": f"SELECT count(*) FROM {qualified_table};",
-        "distinct_grain": f"SELECT count(*) FROM (SELECT DISTINCT {grain} FROM {qualified_table}) t;",
+        "distinct_grain": (
+            f"SELECT count(*) FROM "
+            f"(SELECT DISTINCT {grain} FROM {qualified_table}) t;"
+        ),
         "sum_frame_count": f"SELECT coalesce(sum(frame_count), 0) FROM {qualified_table};",
         "min_frame_count": f"SELECT coalesce(min(frame_count), 0) FROM {qualified_table};",
         "bad_duration": f"SELECT count(*) FROM {qualified_table} WHERE duration_s < 0;",
@@ -193,7 +196,10 @@ def validation_queries(qualified_table: str) -> dict[str, str]:
             f"SELECT count(*) FROM {qualified_table} "
             f"WHERE min_speed_ms < 0 OR max_speed_ms < 0;"
         ),
-        "bad_time_order": f"SELECT count(*) FROM {qualified_table} WHERE start_time_s > end_time_s;",
+        "bad_time_order": (
+            f"SELECT count(*) FROM {qualified_table} "
+            f"WHERE start_time_s > end_time_s;"
+        ),
         "null_grain": (
             f"SELECT count(*) FROM {qualified_table} "
             f"WHERE source_file IS NULL OR track_id IS NULL;"

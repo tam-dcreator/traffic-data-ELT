@@ -73,7 +73,7 @@ class GoldValidationResult:
 
 
 def validate_gold(
-    spark: "SparkSession",
+    spark: SparkSession,
     gold_path: str,
     *,
     expected_trajectory_count: int | None = None,
@@ -161,7 +161,7 @@ def validate_gold(
     # ── 5. Field type check (strict on real Spark) ───────────────────────────
     _pyspark_available = True
     try:
-        from pyspark.sql import functions as F  # noqa: PLC0415
+        from pyspark.sql import functions as F
     except ModuleNotFoundError:
         _pyspark_available = False
 

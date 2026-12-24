@@ -67,7 +67,7 @@ class GoldWriteResult:
 # ---------------------------------------------------------------------------
 
 
-def build_trajectory_summary(silver_df: "DataFrame") -> "DataFrame":
+def build_trajectory_summary(silver_df: DataFrame) -> DataFrame:
     """Aggregate frame-level Silver rows into the Gold trajectory summary.
 
     Pure DataFrame-in / DataFrame-out transformation.  Reproduces V1
@@ -93,10 +93,10 @@ def build_trajectory_summary(silver_df: "DataFrame") -> "DataFrame":
         Gold trajectory-summary DataFrame (schema per ``gold_schema``),
         one row per ``(source_file, track_id)``.
     """
-    from pyspark.sql import Window  # noqa: PLC0415
-    from pyspark.sql import functions as F  # noqa: PLC0415
+    from pyspark.sql import Window
+    from pyspark.sql import functions as F
 
-    from traffic_data_elt.databricks.schemas.gold_schema import (  # noqa: PLC0415
+    from traffic_data_elt.databricks.schemas.gold_schema import (
         COORD_ROUND_DP,
         GOLD_FIELD_NAMES,
         KINEMATIC_ROUND_DP,
@@ -198,8 +198,9 @@ def build_trajectory_summary(silver_df: "DataFrame") -> "DataFrame":
         "end_lon",
     )
 
-    # Guard: projection order must equal the contract.
-    assert gold.columns == GOLD_FIELD_NAMES, (
+    # Guard: projection order must equal the contract. This is an internal
+    # invariant check on code-controlled column lists, not input validation.
+    assert gold.columns == GOLD_FIELD_NAMES, (  # noqa: S101
         f"Gold column order {gold.columns} != contract {GOLD_FIELD_NAMES}"
     )
     return gold
@@ -211,7 +212,7 @@ def build_trajectory_summary(silver_df: "DataFrame") -> "DataFrame":
 
 
 def write_gold(
-    spark: "SparkSession",
+    spark: SparkSession,
     silver_s3_path: str,
     gold_s3_path: str,
     *,
@@ -241,7 +242,7 @@ def write_gold(
     GoldWriteResult
         Counts, frame-conservation, timing, and status.
     """
-    from pyspark.sql import functions as F  # noqa: PLC0415
+    from pyspark.sql import functions as F
 
     start_time = datetime.datetime.now(tz=datetime.timezone.utc)
     ingested_at = start_time
