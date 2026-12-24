@@ -53,10 +53,11 @@ for _p in reversed(_SRC_CANDIDATES):
             sys.path.remove(_p)
         sys.path.insert(0, _p)
 
-from traffic_data_elt.airflow_callbacks import on_pipeline_success, on_task_failure  # noqa: E402
-from traffic_data_elt.config import AwsConfig, NeonConfig  # noqa: E402
-from traffic_data_elt.databricks import bootstrap, production_pipeline as pp  # noqa: E402
-from traffic_data_elt.utils import get_logger  # noqa: E402
+from traffic_data_elt.airflow_callbacks import on_pipeline_success, on_task_failure
+from traffic_data_elt.config import AwsConfig, NeonConfig
+from traffic_data_elt.databricks import bootstrap
+from traffic_data_elt.databricks import production_pipeline as pp
+from traffic_data_elt.utils import get_logger
 
 log = get_logger(__name__)
 
@@ -157,7 +158,7 @@ def traffic_data_v2_production() -> None:
             if "/test/" in str(value) or str(value).endswith("/test"):
                 raise AirflowException(f"production path {name} must not use /test/: {value}")
         wheel_name = bootstrap.versioned_wheel_name(
-            _project_version(), bootstrap.resolve_git_sha(REPO_ROOT)
+            _project_version(), bootstrap.resolve_wheel_identity(REPO_ROOT)
         )
         report = {
             **paths.as_dict(),
@@ -249,7 +250,7 @@ def traffic_data_v2_production() -> None:
     #   * this small task-level retry count handles worker/process death — each
     #     task retry RESUMES the existing multipart upload from the next missing
     #     part (never from byte zero), so 2 is sufficient and avoids a layered
-    #     retry explosion (5 part-retries × N task-retries).
+    #     retry explosion (5 part-retries * N task-retries).
     @task(task_id="ingest_full_bronze", retries=2,
           retry_delay=datetime.timedelta(minutes=1))
     def ingest_full_bronze(cfg: dict) -> dict:
@@ -267,11 +268,11 @@ def traffic_data_v2_production() -> None:
         are preserved in S3 and recorded in the checkpoint. Returns only small
         metadata (no payloads, no checkpoint) for XCom.
         """
-        import boto3  # noqa: PLC0415
-        from botocore.config import Config as BotoConfig  # noqa: PLC0415
+        import boto3
+        from botocore.config import Config as BotoConfig
 
-        from traffic_data_elt.config import BronzeTransferConfig  # noqa: PLC0415
-        from traffic_data_elt.load import (  # noqa: PLC0415
+        from traffic_data_elt.config import BronzeTransferConfig
+        from traffic_data_elt.load import (
             BronzeFatalError,
             BronzeRangedUploader,
         )
@@ -316,34 +317,86 @@ def traffic_data_v2_production() -> None:
         return cfg
 
     # ── Silver ──────────────────────────────────────────────────────────────────
+    # Run-versioned Silver: each run writes to an immutable prefix
+    #   silver/pneuma/trajectories/runs/<silver_run_id>/
+    # A fresh silver_run_id is generated per attempt, so a retry never lands on a
+    # half-written prefix; failed/old prefixes are reclaimed by the end-of-DAG
+    # cleanup task. The previous successful snapshot (pointed to by _CURRENT) is
+    # left untouched until the ENTIRE DAG succeeds.
     @task(task_id="run_full_silver")
     def run_full_silver(cfg: dict) -> dict:
+        import uuid
+
+        aws = AwsConfig.from_env()
+        silver_run_id = "r" + uuid.uuid4().hex[:10]
+        silver_run_path = aws.silver_run_root(silver_run_id)
+        # The run root is a container; the authoritative passing dataset Gold
+        # reads is the _passing/ child. write_silver stages the full parse under
+        # _all/ and validate_silver writes _passing/ / _failed/ / _diagnostics/.
+        silver_passing_path = aws.silver_passing_root(silver_run_id)
         params = pp.silver_job_params(
-            cfg["wheel_path"], cfg["bucket"], cfg["bronze_key"], cfg["silver_root"],
+            cfg["wheel_path"], cfg["bucket"], cfg["bronze_key"], silver_run_path,
             uc_catalog=UC_CATALOG, uc_schema=UC_SCHEMA, uc_volume=UC_VOLUME,
+            silver_run_id=silver_run_id,
+            silver_max_reject_fraction=SILVER_MAX_REJECT_FRACTION,
         )
-        run_id = pp.submit_notebook_job(
+        dbx_run_id = pp.submit_notebook_job(
             DATABRICKS_PROFILE, "v2-prod-silver", SILVER_NOTEBOOK, params
         )
-        _poll_databricks_run(run_id)
-        return {**cfg, "silver_run_id": run_id}
+        _poll_databricks_run(dbx_run_id)
+        # The notebook itself enforces archive_csv_count == distinct source_file
+        # and the Silver invariants; a failure raises → this task fails → Gold
+        # never runs and _CURRENT is never written.
+        return {**cfg, "silver_run_id": silver_run_id,
+                "silver_run_path": silver_run_path,
+                "silver_passing_path": silver_passing_path}
 
     @task(task_id="validate_silver")
     def validate_silver(cfg: dict) -> dict:
-        """Dynamic Silver validation (invariants only; no fixture counts)."""
+        """Cheaply re-confirm the run prefix is a non-empty Silver dataset, then
+        promote it via the tiny ``_CURRENT`` control object.
+
+        All heavy validation (row count vs archive, no-null source_file, true
+        m/s, schema) runs on Spark INSIDE the notebook — the right layer for a
+        billion-row dataset. This Airflow gate only re-reads Parquet METADATA
+        (``count_rows`` + schema presence — no row materialisation, no
+        ``collect()``) so the Airflow driver memory stays bounded, then promotes
+        the validated run with a single small S3 PUT. Promotion never copies or
+        rewrites the Silver Parquet snapshot.
+        """
+        import boto3
+
         aws = AwsConfig.from_env()
-        metrics = _read_parquet_metrics(aws, cfg["silver_root"])
+        # Read the authoritative PASSING child, not the run root (the root is a
+        # container of _passing/ / _failed/ / _diagnostics/ / _all children).
+        passing_path = cfg["silver_passing_path"]
+        metrics = _read_parquet_metrics(aws, passing_path)
         if metrics["row_count"] <= 0:
-            raise AirflowException("Silver row_count must be > 0.")
-        if metrics["source_file_count"] <= 0:
-            raise AirflowException("Silver must contain at least one source_file.")
-        return {**cfg, "silver_rows": metrics["row_count"],
-                "silver_source_files": metrics["source_file_count"]}
+            raise AirflowException(f"Silver passing dataset {passing_path} row_count must be > 0.")
+        if not metrics["has_source_file"]:
+            raise AirflowException(
+                f"Silver passing dataset {passing_path} is missing the source_file "
+                f"column — not a valid Silver trajectories dataset."
+            )
+        # Promote: point _CURRENT at this validated run. Old _CURRENT (previous
+        # success) is overwritten; the previous run prefix is retained until
+        # the end-of-DAG cleanup.
+        pp.write_silver_current(aws, cfg["silver_run_id"],
+                                s3_client=boto3.client("s3", region_name=aws.region))
+        log.info(
+            "Silver run promoted: run_id=%s passing_path=%s rows=%d",
+            cfg["silver_run_id"], passing_path, metrics["row_count"],
+        )
+        return {**cfg, "silver_rows": metrics["row_count"]}
 
     # ── Gold ────────────────────────────────────────────────────────────────────
     @task(task_id="run_full_gold")
     def run_full_gold(cfg: dict) -> dict:
-        params = pp.gold_job_params(cfg["wheel_path"], cfg["silver_root"], cfg["gold_root"])
+        # Gold reads EXACTLY the validated Silver _passing/ child, never the run
+        # root (a container) nor the parent .../trajectories/ directory — so
+        # partial/previous runs, the _all/ staging, _failed/, _diagnostics/, and
+        # the _CURRENT control object can never be swept into a Gold read.
+        params = pp.gold_job_params(cfg["wheel_path"], cfg["silver_passing_path"], cfg["gold_root"])
         run_id = pp.submit_notebook_job(
             DATABRICKS_PROFILE, "v2-prod-gold", GOLD_NOTEBOOK, params
         )
@@ -430,6 +483,42 @@ def traffic_data_v2_production() -> None:
         return cfg
 
     # ── Cleanup (ALL_SUCCESS only) ──────────────────────────────────────────────
+    # Silver run retention: after the ENTIRE DAG succeeds, keep only the run that
+    # _CURRENT points to and remove every other run prefix under runs/ — both the
+    # previous successful snapshot and any failed/incomplete prefixes from this
+    # session's retries. Runs only on ALL_SUCCESS so a failure midway leaves the
+    # previous good snapshot AND the failed run in place for diagnosis. Never
+    # rewrites Silver data; the retained run is the one Gold/Neon/dbt just used.
+    @task(task_id="cleanup_old_silver_runs", trigger_rule=TriggerRule.ALL_SUCCESS)
+    def cleanup_old_silver_runs(cfg: dict | None = None) -> dict:
+        """Retain the promoted Silver run; remove every other run prefix.
+
+        Derives the run to keep from ``cfg["silver_run_id"]`` (the run this DAG
+        just promoted) and falls back to the persisted ``_CURRENT`` pointer, so
+        the task is also runnable as a standalone Airflow UI test without an
+        upstream XCom. If neither is available it skips cleanup (success, 0
+        removed) rather than deleting blindly or crashing — cleanup is a
+        best-effort retention step and must never fail the DAG after the whole
+        pipeline has already succeeded.
+        """
+        import boto3
+
+        aws = AwsConfig.from_env()
+        s3 = boto3.client("s3", region_name=aws.region)
+        keep = pp.resolve_keep_run_id(cfg, aws, s3_client=s3)
+        if not keep:
+            log.warning(
+                "cleanup_old_silver_runs: no silver_run_id in cfg and no _CURRENT "
+                "pointer — nothing identified to retain, skipping cleanup "
+                "(0 removed). Run the Silver parse + promotion steps to populate "
+                "_CURRENT first."
+            )
+            return {**(cfg or {}), "silver_runs_removed": 0}
+        removed = pp.cleanup_old_silver_runs(aws, keep, s3_client=s3)
+        log.info("Silver retention: kept %s, removed %d old/failed run(s)",
+                 keep, len(removed))
+        return {**(cfg or {}), "silver_runs_removed": len(removed)}
+
     @task(task_id="drop_v2_temp_volume", trigger_rule=TriggerRule.ALL_SUCCESS)
     def drop_v2_temp_volume(cfg: dict) -> dict:
         res = bootstrap.default_command_runner(
@@ -475,7 +564,8 @@ def traffic_data_v2_production() -> None:
     n2 = validate_neon_production(n1)
     d1 = run_dbt_v2_production(n2)
     d2 = validate_dbt_production(d1)
-    drop = drop_v2_temp_volume(d2)
+    s_cleanup = cleanup_old_silver_runs(d2)
+    drop = drop_v2_temp_volume(s_cleanup)
     verify = verify_v2_temp_removed(drop)
     pipeline_success(verify)
 
@@ -589,22 +679,26 @@ def _neon_load_mode() -> str:
 
 
 def _read_parquet_metrics(aws, silver_path: str) -> dict:
-    """Read Silver row_count + distinct source_file count via boto3+pyarrow.
+    """Read ONLY Parquet metadata for a Silver run prefix.
 
-    Isolated here so the DAG body stays thin; not exercised by unit tests
-    (requires live S3 + parquet libs).
+    ``count_rows`` and schema inspection read Parquet metadata — no row data is
+    materialised, so Airflow driver memory stays bounded regardless of the
+    Silver row count. The authoritative data-quality validation (distinct
+    source_file vs archive CSV count, no-null source_file, true m/s, schema
+    types) runs on Spark inside the notebook; this helper is the cheap
+    Airflow-side existence/non-empty gate.
     """
-    import pyarrow.dataset as ds  # noqa: PLC0415
+    import pyarrow.dataset as ds
     dataset = ds.dataset(silver_path, format="parquet")
-    table = dataset.to_table(columns=["source_file"])
-    source_files = set(table.column("source_file").to_pylist())
-    return {"row_count": dataset.count_rows(), "source_file_count": len(source_files)}
+    row_count = dataset.count_rows()
+    has_source_file = "source_file" in {f.name for f in dataset.schema}
+    return {"row_count": row_count, "has_source_file": has_source_file}
 
 
 def _read_gold_metrics(aws, gold_path: str) -> dict:
     """Read Gold row_count + SUM(frame_count) via pyarrow."""
-    import pyarrow.compute as pc  # noqa: PLC0415
-    import pyarrow.dataset as ds  # noqa: PLC0415
+    import pyarrow.compute as pc
+    import pyarrow.dataset as ds
     dataset = ds.dataset(gold_path, format="parquet")
     table = dataset.to_table(columns=["frame_count"])
     frame_sum = int(pc.sum(table.column("frame_count")).as_py() or 0)
@@ -613,29 +707,28 @@ def _read_gold_metrics(aws, gold_path: str) -> dict:
 
 def _read_neon_metrics(neon) -> dict:
     """Read Neon serving row_count, SUM(frame_count), distinct grain, sizes."""
-    import psycopg  # noqa: PLC0415
-    from traffic_data_elt.databricks.schemas import serving_schema as ss  # noqa: PLC0415
+    import psycopg
+
+    from traffic_data_elt.databricks.schemas import serving_schema as ss
 
     fq = ss.qualified_serving_table()
-    with psycopg.connect(connect_timeout=30, **neon.conninfo()) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"select count(*), coalesce(sum(frame_count),0), "
-                f"count(distinct (source_file, track_id)) from {fq}"
-            )
-            rows, frames, grain = cur.fetchone()
-            cur.execute(f"select pg_total_relation_size('{fq}')")
-            total_bytes = cur.fetchone()[0]
+    with psycopg.connect(connect_timeout=30, **neon.conninfo()) as conn, conn.cursor() as cur:
+        cur.execute(
+            f"select count(*), coalesce(sum(frame_count),0), "
+            f"count(distinct (source_file, track_id)) from {fq}"
+        )
+        rows, frames, grain = cur.fetchone()
+        cur.execute(f"select pg_total_relation_size('{fq}')")
+        total_bytes = cur.fetchone()[0]
     return {"row_count": int(rows), "frame_sum": int(frames),
             "distinct_grain": int(grain), "total_bytes": int(total_bytes)}
 
 
 def _read_scalar(neon, sql: str) -> int:
-    import psycopg  # noqa: PLC0415
-    with psycopg.connect(connect_timeout=30, **neon.conninfo()) as conn:
-        with conn.cursor() as cur:
-            cur.execute(sql)
-            return int(cur.fetchone()[0])
+    import psycopg
+    with psycopg.connect(connect_timeout=30, **neon.conninfo()) as conn, conn.cursor() as cur:
+        cur.execute(sql)
+        return int(cur.fetchone()[0])
 
 
 traffic_data_v2_production()

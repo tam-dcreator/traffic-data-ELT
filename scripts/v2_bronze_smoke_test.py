@@ -65,7 +65,7 @@ def main() -> int:
 
     try:
         aws = AwsConfig.from_env()
-    except EnvironmentError as exc:
+    except OSError as exc:
         log.error("configuration error: %s", exc)
         log.error("set AWS_REGION and S3_BUCKET before running the smoke test")
         return 2
@@ -78,7 +78,7 @@ def main() -> int:
     try:
         with extractor.open() as body:
             result = uploader.upload_stream(body, "test", filename)
-    except Exception as exc:  # noqa: BLE001 - top-level script boundary
+    except Exception as exc:
         log.error("smoke test failed during upload: %s", exc)
         return 1
 

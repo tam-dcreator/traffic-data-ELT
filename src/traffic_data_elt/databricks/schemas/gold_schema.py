@@ -105,7 +105,7 @@ def get_gold_schema():  # -> pyspark.sql.types.StructType
     Called lazily so the module can be imported without PySpark installed.
     Raises ``ModuleNotFoundError`` if PySpark is unavailable.
     """
-    from pyspark.sql.types import (  # noqa: PLC0415
+    from pyspark.sql.types import (
         DoubleType,
         IntegerType,
         LongType,

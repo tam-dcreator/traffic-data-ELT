@@ -114,7 +114,7 @@ def main() -> int:
 
     # 1. Real preflight (proves real 206 + Content-Range total for the archive).
     #    Retry transient errors (e.g. Zenodo 504) as the production uploader does.
-    from traffic_data_elt.load.bronze_ingest import (  # noqa: PLC0415
+    from traffic_data_elt.load.bronze_ingest import (
         BronzeTransientError,
     )
     pf_session = requests.Session()
@@ -202,17 +202,17 @@ def main() -> int:
             try:
                 s3.abort_multipart_upload(Bucket=bucket, Key=test_key, UploadId=upload_id)
                 print("[cleanup] aborted incomplete MPU")
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 print(f"[cleanup] abort failed: {exc}")
         try:
             s3.delete_object(Bucket=bucket, Key=test_key)
             print("[cleanup] deleted test object")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             print(f"[cleanup] delete object failed: {exc}")
         try:
             store.delete(test_key)
             print("[cleanup] deleted checkpoint (if any)")
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         # Remove any temp files.
         for f in temp_dir.glob("bronze_part_*"):

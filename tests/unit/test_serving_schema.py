@@ -14,12 +14,12 @@ from traffic_data_elt.databricks.schemas.gold_schema import GOLD_FIELD_NAMES
 class TestColumnContract:
     def test_column_count_derived_not_literal(self):
         # SERVING_COLUMN_COUNT must be derived from the contract (no drift).
-        assert ss.SERVING_COLUMN_COUNT == len(ss._SERVING_COLUMNS)
-        assert ss.SERVING_COLUMN_COUNT == len(ss.SERVING_COLUMN_NAMES)
+        assert len(ss._SERVING_COLUMNS) == ss.SERVING_COLUMN_COUNT
+        assert len(ss.SERVING_COLUMN_NAMES) == ss.SERVING_COLUMN_COUNT
 
     def test_column_count_matches_gold_contract(self):
         # The serving contract width equals the Gold contract width.
-        assert ss.SERVING_COLUMN_COUNT == len(GOLD_FIELD_NAMES)
+        assert len(GOLD_FIELD_NAMES) == ss.SERVING_COLUMN_COUNT
 
     def test_columns_match_gold_order(self):
         assert ss.SERVING_COLUMN_NAMES == GOLD_FIELD_NAMES

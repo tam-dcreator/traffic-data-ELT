@@ -34,60 +34,90 @@ S3 Bronze
         │  download_and_extract()
         ▼
 UC Managed Volume (temporary only)
-/Volumes/<catalog>/<schema>/v2_temp/runs/<run_id>/
-├── source/pNEUMA_dataset.zip              ← temporary copy
-└── extracted/*.csv                        ← temporary extracted CSV(s)
+/Volumes/<catalog>/<schema>/v2_temp/
+├── runs/<run_id>/source/pNEUMA_dataset.zip   ← per-run temporary ZIP copy
+└── extracted/<archive>/*.csv                 ← shared extraction (reused on rerun)
         │
         │  PneumaExtractor.extract_from_lines(...)
         ▼
 Spark DataFrame  (explicit Silver schema)
         │
-        │  write_silver()
+        │  write_silver()  — AQE coalesce + repartition backstop → ~256 MB objects
         ▼
-S3 Silver
-└── silver/pneuma/trajectories/            ← normalised Parquet (persistent)
+S3 Silver  (run-versioned prefix silver/pneuma/trajectories/runs/<run_id>/)
         │
         │  validate_silver()  — strict on real Spark
+        │  structural checks HARD; row-value checks (speed/coord bounds,
+        │  negative speed) TOLERATED via a fractional gate — failing rows are
+        │  quarantined to a _failed/ sibling and copied to _diagnostics/, and
+        │  the run fails only when failed_fraction > SILVER_MAX_REJECT_FRACTION.
+        │  The run prefix is rewritten to PASSING rows; the _failed/ and
+        │  _diagnostics/ siblings are invisible to Gold/metadata reads (Spark
+        │  and pyarrow skip underscore-prefixed paths).
         ▼
-Cleanup /Volumes/.../runs/<run_id>/        ← deleted after validation passes
+Cleanup /Volumes/.../runs/<run_id>/        ← per-run ZIP + run dir removed after
+                                             validation passes; the shared
+                                             extracted/<archive>/ dir is RETAINED
+                                             for rerun reuse and dropped only when
+                                             the whole pipeline succeeds (v2_temp drop)
 ```
 
 **Durable state after a successful run:**
 
 ```
 S3 Bronze  →  immutable compressed source ZIP
-S3 Silver  →  normalised Parquet
+S3 Silver  →  normalised Parquet (PASSING rows at the run prefix)
 ```
 
-The Unity Catalog volume is temporary working storage only.
-Extracted CSVs and ZIP copies are removed after successful Silver validation.
+The Unity Catalog volume is temporary working storage only. The per-run ZIP
+and run directory are removed after successful Silver validation; the shared
+`extracted/<archive>/` extraction is retained so a rerun can skip re-extraction
+and is dropped only when the full pipeline succeeds (the `v2_temp` volume drop).
 
 ---
 
 ## Directory layout
 
+The reusable **runtime modules** live in the installable shared package under
+`src/traffic_data_elt/databricks/` (they ship inside the `traffic-data-elt`
+wheel, so notebooks import `traffic_data_elt.databricks.*` from a versioned
+artifact). Only **orchestration assets** — notebooks, job definitions, schema
+DDL helpers, and contract docs — live under `v2_cloud/databricks/`.
+
 ```
-v2_cloud/databricks/
-├── README.md                  ← this file
-├── GOLD_CONTRACT.md           ← authoritative Gold trajectory_summary contract
-├── bronze_reader.py           ← S3 ZIP download, UC volume extraction, cleanup
-├── silver_writer.py           ← PneumaRecord → Spark DataFrame → S3 Parquet
-├── silver_validator.py        ← strict Silver post-write validation
-├── gold_transformer.py        ← Silver frames → trajectory_summary → S3 Gold
-├── gold_validator.py          ← strict Gold post-write validation (14 checks)
-├── gold_parity.py             ← pure-Python V1/V2 field-level parity comparison
-├── schemas/
-│   ├── silver_schema.py       ← explicit Silver StructType + validation bounds
-│   └── gold_schema.py         ← explicit Gold StructType + rounding/tolerance
+src/traffic_data_elt/databricks/     ← runtime modules (shipped in the wheel)
+├── bronze_reader.py         ← S3 ZIP download, UC volume extraction (ALL CSVs), cleanup
+├── uc_volumes.py            ← UC volume path + temp-volume lifecycle (drop_temp_volume)
+├── silver_writer.py         ← PneumaRecord → Spark DataFrame → S3 Parquet (km/h → m/s)
+├── silver_validator.py      ← strict Silver post-write validation
+├── gold_transformer.py      ← Silver frames → trajectory_summary → S3 Gold
+├── gold_validator.py        ← strict Gold post-write validation
+├── gold_parity.py           ← pure-Python V1/V2 field-level parity comparison
+├── neon_loader.py           ← S3 Gold → Neon serving load/publish + measured storage
+├── bootstrap.py             ← UC volume/wheel/notebook bootstrap (CLI seam)
+├── production_pipeline.py   ← path resolution + Bronze idempotency helpers
+└── schemas/
+    ├── silver_schema.py     ← explicit Silver StructType + validation bounds
+    ├── gold_schema.py       ← explicit Gold StructType + rounding/tolerance
+    └── serving_schema.py    ← Neon serving DDL + measured pg_*_size queries
+
+v2_cloud/databricks/                 ← orchestration assets only
+├── README.md                ← this file
+├── GOLD_CONTRACT.md         ← authoritative Gold trajectory_summary contract
 ├── notebooks/
-│   ├── silver_pipeline.py     ← Silver orchestration notebook (cell-by-cell)
-│   └── gold_pipeline.py       ← Gold orchestration notebook (cell-by-cell)
+│   ├── silver_pipeline.py   ← Silver orchestration notebook (cell-by-cell)
+│   ├── gold_pipeline.py     ← Gold orchestration notebook (cell-by-cell)
+│   └── serving_pipeline.py  ← Serving (Neon load) orchestration notebook
 ├── jobs/
-│   ├── silver_job.yml         ← Silver Databricks Bundles job definition
-│   └── gold_job.yml           ← Gold Databricks Bundles job definition
-└── setup/
-    └── create_uc_volume.sql   ← one-time Unity Catalog volume setup
+│   ├── silver_job.yml       ← Silver Databricks Bundles job definition
+│   └── gold_job.yml         ← Gold Databricks Bundles job definition
+└── schemas/                 ← job/schema helpers
 ```
+
+The UC working volume (`v2_temp`) and the durable wheel-artifact volume
+(`v2_artifacts`) are created **programmatically** by the DAG bootstrap
+(`bootstrap.ensure_temp_volume` / `ensure_artifact_volume`) — there is no
+manual one-time SQL step to run.
 
 ---
 
@@ -112,6 +142,27 @@ databricks current-user me
 
 A profile is written to `~/.databrickscfg`.
 The Databricks SDK and `databricks-connect` both read this profile automatically.
+
+### Fresh-workspace prerequisites (required, one-time)
+
+On a brand-new Databricks account these must exist before any Silver/Gold/
+serving job can read S3 or reach Neon. They are **not** created by the DAG
+bootstrap (which only makes UC volumes, deploys the wheel, and imports the
+notebooks):
+
+1. **UC storage credential + S3 external location** — the notebooks read S3 via
+   a Unity Catalog external location (`spark.read.parquet("s3://...")`, no
+   boto3 keys on serverless). Create a storage credential backed by the IAM
+   role (`v2_cloud/aws/iam/sample-iam-config.yaml`) and an external location
+   for the bucket (`v2_cloud/aws/s3/sample-s3-role-config.yaml`). Without this,
+   every S3 read fails on a fresh workspace.
+2. **Neon secret scope** — store the Neon password in a Databricks secret scope
+   (`v2-neon` / `db-password` by default) using
+   `scripts/bootstrap_databricks_neon_secret.py`. The serving job reads the
+   password from this scope, never from a job parameter.
+
+See the root `README.md` "Fresh Cloud Setup (V2, from zero)" for the full
+ordered sequence.
 
 ### What NOT to do
 
@@ -168,18 +219,20 @@ Databricks Serverless compute does not provide durable node-local storage
 a POSIX-compatible path (`/Volumes/...`) accessible from serverless compute
 and persists across task retries within the same run.
 
-### One-time setup
+### Volume creation (automatic)
 
-Run the SQL in `setup/create_uc_volume.sql` once in a Databricks SQL editor
-or notebook cell:
+The temporary `v2_temp` volume is created programmatically by the DAG bootstrap
+step (`bootstrap.ensure_temp_volume`), which is equivalent to:
 
 ```sql
 CREATE VOLUME IF NOT EXISTS workspace.default.v2_temp
   COMMENT 'Temporary V2 Silver pipeline working storage';
 ```
 
-The volume does not need to be large — the test ZIP is a few MB and the
-extracted CSV is ~120 MB.
+No manual SQL step is required. If a run opts into
+`DROP_TEMP_VOLUME_ON_SUCCESS=true`, the bootstrap recreates the volume before
+the next Silver run. The volume does not need to be large — the test ZIP is a
+few MB; a production run extracts one CSV per drone/session into it transiently.
 
 ### Run directory structure
 
@@ -190,13 +243,17 @@ Each pipeline run creates an isolated sub-directory:
 └── runs/
     └── <run_id>/
         ├── source/
-        │   └── pnemas-sample.zip
+        │   └── <archive>.zip
         └── extracted/
-            └── pnemas.csv
+            ├── <csv-1>.csv     ← every CSV member is extracted
+            ├── <csv-2>.csv
+            └── ...
 ```
 
-`<run_id>` is a short UUID generated at notebook startup.
-All files and the run directory are removed after successful Silver validation.
+`<run_id>` is a short UUID generated at notebook startup. **All** CSV members
+of the archive are extracted (one per drone/session) and parsed into a single
+Silver write, so every `source_file` reaches Silver. All files and the run
+directory are removed after successful Silver validation.
 
 ---
 
@@ -247,10 +304,10 @@ Defined in `schemas/silver_schema.py`.
 | `track_id` | IntegerType | Vehicle identifier |
 | `vehicle_type` | StringType | Car, Motorcycle, Taxi, Bus, etc. |
 | `traveled_d_m` | DoubleType | Total track distance (metres) |
-| `avg_speed_ms` | DoubleType | Track-level average speed (m/s) |
+| `avg_speed_ms` | DoubleType | Track-level average speed (m/s) — converted from the source km/h at this Silver boundary (÷ 3.6) |
 | `lat` | DoubleType | Frame latitude — valid: 37.9–38.1 |
 | `lon` | DoubleType | Frame longitude — valid: 23.6–23.9 |
-| `speed_ms` | DoubleType | Instantaneous speed (m/s) ≥ 0 |
+| `speed_ms` | DoubleType | Instantaneous speed (m/s) ≥ 0 — converted from the source km/h at this Silver boundary (÷ 3.6) |
 | `lon_acc_ms2` | DoubleType | Longitudinal acceleration (m/s²) |
 | `lat_acc_ms2` | DoubleType | Lateral acceleration (m/s²) |
 | `timestamp_s` | DoubleType | Elapsed seconds since recording start |
@@ -259,6 +316,16 @@ Defined in `schemas/silver_schema.py`.
 
 Schema is built lazily via `get_silver_schema()` so the module can be
 imported without PySpark in local unit tests.
+
+**Unit handling.** The pNEUMA source records speed in **km/h** and acceleration
+in **m/s²**. The shared parser (`extract/pneuma.py`) preserves the source values
+faithfully on `PneumaRecord.avg_speed_ms` / `speed_ms` (the field names predate
+this convention; they hold the raw km/h source value) — it never converts.
+The km/h → m/s conversion (÷ 3.6) happens exactly once per lineage at a single
+normalisation boundary: V2 Silver (`silver_writer`) and V1 dbt staging
+(`stg_vehicle_trajectories`). So `avg_speed_ms` / `speed_ms` in Silver, Gold,
+Neon, and the dbt marts are genuine m/s. Accelerations are already m/s² and are
+never converted.
 
 ---
 
@@ -533,10 +600,9 @@ computation stays in Spark. Neon holds compact relational serving data only
 
 ### Neon environments and safety
 
-- Targets the configured Neon branch (`NEON_BRANCH`). This milestone uses
-  `dev`; `production` is never written. Production writes require an explicit
-  `ALLOW_PRODUCTION_WRITE=true`, so a stray target cannot be published by
-  accident.
+- Targets the configured Neon branch (`NEON_BRANCH`). Production writes require
+  an explicit `ALLOW_PRODUCTION_WRITE=true`, so a stray target cannot be
+  published by accident.
 - Control-plane operations use the `neon` CLI with `NEON_API_KEY` (see
   `.devcontainer/SETUP.md`). The API key is **not** a database password.
 - The data-plane connection uses `NEON_DB_*` (`sslmode=require`). The password
@@ -587,13 +653,19 @@ dbt docs generate --target v2_dev
 
 ---
 
-## What is not in scope for this milestone
+## Implemented
+
+- Full multi-CSV Bronze → Silver → Gold → Neon pipeline (every archive CSV
+  reaches Silver; multiple `source_file` values reach Gold).
+- Full V2 Airflow orchestration DAG (`v2_cloud/airflow/dags/`) with programmatic
+  UC volume / wheel / notebook bootstrap.
+- Full ~15.76 GB production archive processing (resumable ranged-multipart
+  Bronze ingestion; Databricks serverless Silver/Gold).
+- Neon serving load with source-scoped publish and measured storage metrics.
+
+## Out of scope (future work)
 
 - Additional Gold datasets: `traffic_metrics`, `vehicle_type_metrics`, time
   aggregates, area aggregates
-- Neon **production** promotion / branch merge (dev only here)
 - CI-generated Neon branches
-- Full V2 Airflow orchestration DAG
-- Full production archive processing (~15 GB)
-- Production code packaging/deployment redesign
-- Classic Databricks clusters / `DATABRICKS_CLUSTER_ID`
+- Classic Databricks clusters / `DATABRICKS_CLUSTER_ID` (serverless only)

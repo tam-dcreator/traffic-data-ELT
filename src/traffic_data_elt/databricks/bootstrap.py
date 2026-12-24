@@ -24,9 +24,11 @@ schema, volume, wheel name, git SHA, artifact path) are handled.
 
 Wheel identity
 --------------
-The deployed artifact is versioned by project version **and** git SHA::
+The deployed artifact is versioned by project version **and** git SHA, with the
+SHA carried in the PEP 427 build-tag slot (prefixed with ``0_`` so it starts
+with a digit, as the spec requires)::
 
-    traffic_data_elt-<version>-<git_sha>-py3-none-any.whl
+    traffic_data_elt-<version>-0_<git_sha>-py3-none-any.whl
 
 so a given commit maps to exactly one immutable artifact.  ``pip wheel`` always
 produces the un-suffixed ``traffic_data_elt-<version>-py3-none-any.whl``; the
@@ -38,9 +40,9 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 from traffic_data_elt.utils import get_logger
 
@@ -48,6 +50,11 @@ log = get_logger(__name__)
 
 # Package distribution name as it appears in the built wheel filename.
 _DIST_NAME = "traffic_data_elt"
+
+# PEP 427 build tags must start with a digit. The git SHA (which may start with
+# a letter, e.g. "ca10ffb") is placed in the build-tag slot with this numeric
+# prefix so the wheel filename stays valid for pip.
+_BUILD_TAG_PREFIX = "0_"
 
 # Volume that must never be treated as a temporary/working volume.
 _ARTIFACT_VOLUME_DEFAULT = "v2_artifacts"
@@ -75,31 +82,52 @@ class CommandResult:
 CommandRunner = Callable[[list[str]], CommandResult]
 
 
-def default_command_runner(cmd: list[str], *, timeout: int = 900) -> CommandResult:
+def default_command_runner(
+    cmd: list[str], *, timeout: int = 900, stdin: str | None = None
+) -> CommandResult:
     """Run *cmd* as a subprocess with ``DATABRICKS_HOST`` stripped.
 
     Captures stdout/stderr as text.  Never raises on non-zero exit — the caller
     inspects :pyattr:`CommandResult.returncode`.
+
+    Parameters
+    ----------
+    stdin:
+        Optional string fed to the child process on standard input. This is how
+        secrets are passed to the Databricks CLI (``secrets put-secret``) so the
+        secret value never appears in argv or logs.
     """
     env = dict(os.environ)
     env.pop("DATABRICKS_HOST", None)
     try:
-        p = subprocess.run(
-            cmd, capture_output=True, text=True, env=env, timeout=timeout
+        # Trusted, code-constructed argv (databricks/pip/git) — never user input;
+        # returncode is inspected by callers rather than raising via check=True.
+        p = subprocess.run(  # noqa: S603, PLW1510
+            cmd, capture_output=True, text=True, env=env, timeout=timeout,
+            input=stdin,
         )
         return CommandResult(p.returncode, p.stdout, p.stderr)
     except (subprocess.SubprocessError, OSError) as exc:  # pragma: no cover - env dependent
         return CommandResult(1, "", str(exc))
 
 
-def _databricks_argv(profile: str, *args: str) -> list[str]:
+def databricks_argv(profile: str, *args: str) -> list[str]:
     """Build a ``databricks`` argv, honouring the implicit-DEFAULT convention.
 
     The implicit ``[DEFAULT]`` profile is selected by OMITTING ``--profile``;
     passing ``--profile DEFAULT`` fails to resolve on the Databricks CLI.
+
+    This is the single shared argv builder used by both the bootstrap helpers
+    and the Neon-secret bootstrap script so the profile convention lives in one
+    place.
     """
     prefix = [] if profile.upper() in ("", "DEFAULT") else ["--profile", profile]
     return ["databricks", *prefix, *args]
+
+
+# Backwards-compatible private alias (kept so existing internal call sites and
+# tests that reference the old name continue to work).
+_databricks_argv = databricks_argv
 
 
 # ---------------------------------------------------------------------------
@@ -119,8 +147,7 @@ def parse_volume_path(volume_path: str) -> tuple[str, str, str]:
         If the path does not contain catalog/schema/volume components.
     """
     p = volume_path.strip()
-    if p.startswith("dbfs:"):
-        p = p[len("dbfs:"):]
+    p = p.removeprefix("dbfs:")
     parts = p.strip("/").split("/")
     if parts and parts[0] == "Volumes":
         parts = parts[1:]
@@ -139,13 +166,27 @@ def parse_volume_path(volume_path: str) -> tuple[str, str, str]:
 def versioned_wheel_name(version: str, git_sha: str) -> str:
     """Return the SHA-stamped wheel filename for *version* + *git_sha*.
 
+    The git SHA is carried in the PEP 427 **build-tag** slot of the wheel
+    filename::
+
+        {distribution}-{version}-{build tag}-{python}-{abi}-{platform}.whl
+
+    PEP 427 requires the build tag to **start with a digit**, so the SHA is
+    prefixed with ``0_`` (e.g. ``0_abc1234``). A bare SHA such as ``abc1234``
+    would produce ``...-0.1.0-abc1234-py3-none-any.whl``, which pip rejects with
+    "is not a valid wheel filename" because ``abc1234`` is neither a valid build
+    tag (must start with a digit) nor part of the version.
+
+    The build tag does not change the installed version — the wheel still
+    installs as *version* — but it keeps one commit → one immutable artifact.
+
     Example: ``versioned_wheel_name("0.1.0", "abc1234")`` →
-    ``"traffic_data_elt-0.1.0-abc1234-py3-none-any.whl"``.
+    ``"traffic_data_elt-0.1.0-0_abc1234-py3-none-any.whl"``.
     """
     if not version:
         raise ValueError("version is required")
     sha = git_sha or "nogit"
-    return f"{_DIST_NAME}-{version}-{sha}-py3-none-any.whl"
+    return f"{_DIST_NAME}-{version}-{_BUILD_TAG_PREFIX}{sha}-py3-none-any.whl"
 
 
 # ---------------------------------------------------------------------------
@@ -159,6 +200,107 @@ def resolve_git_sha(
     """Return the short git SHA of *repo_root*, or ``"nogit"`` if unavailable."""
     res = runner(["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"])
     return res.stdout.strip() if res.ok and res.stdout.strip() else "nogit"
+
+
+# ---------------------------------------------------------------------------
+# Wheel identity (commit SHA when clean; SHA + content fingerprint when dirty)
+# ---------------------------------------------------------------------------
+#
+# The deployed wheel is named from a single "identity" string placed in the
+# PEP 427 build-tag slot. Using the bare git SHA is correct ONLY when the
+# working tree is clean (one commit → one immutable artifact, reused across
+# runs). On a development branch with UNCOMMITTED changes, the SHA alone is a
+# trap: a wheel previously built and uploaded from the committed code at that
+# SHA already exists, so ``ensure_versioned_wheel`` would REUSE it and the
+# notebook would ``pip install`` STALE packaged code, silently ignoring the
+# working-tree edits.
+#
+# ``resolve_wheel_identity`` fixes that. When the working tree is dirty it
+# appends a short fingerprint of the EXACT build inputs (``pyproject.toml`` +
+# ``src/**``) — the files ``pip wheel`` actually packages — so a wheel built
+# from changed source gets a DIFFERENT filename than the committed-SHA wheel
+# and can never be reused in its place. The fingerprint is sensitive to tracked
+# edits AND to untracked new source modules (e.g. a freshly added
+# ``uc_volumes.py``), so any source divergence forces a rebuild.
+
+# Length of the content-fingerprint suffix appended to the SHA on a dirty tree.
+# Kept short — it only has to differ when the source differs, not be
+# cryptographically unique.
+_CONTENT_FP_LEN = 10
+
+
+def resolve_wheel_identity(
+    repo_root: str | Path, *, runner: CommandRunner = default_command_runner
+) -> str:
+    """Return the build-tag identity for the versioned wheel name.
+
+    Clean working tree → the git short SHA (stable; reused across runs so a
+    clean commit maps to one immutable artifact). Dirty working tree →
+    ``"<sha>d<content_fp>"`` where the content fingerprint hashes
+    ``pyproject.toml`` + ``src/**``, so changed (uncommitted) source — including
+    untracked new modules — produces a different filename and is never mistaken
+    for the committed-SHA wheel. ``versioned_wheel_name`` prefixes this with
+    ``0_`` so the PEP 427 build tag still starts with a digit.
+    """
+    short_sha = resolve_git_sha(repo_root, runner=runner)
+    if _working_tree_dirty(repo_root, runner=runner):
+        fp = _source_content_fingerprint(repo_root)
+        return f"{short_sha}d{fp[:_CONTENT_FP_LEN]}"
+    return short_sha
+
+
+def _working_tree_dirty(
+    repo_root: str | Path, *, runner: CommandRunner = default_command_runner
+) -> bool:
+    """True when *repo_root* has uncommitted/untracked changes.
+
+    Uses ``git status --porcelain --no-optional-locks`` (``--no-optional-locks``
+    avoids writing the index, so this works on a READ-ONLY bind mount). If git
+    is unavailable or errors (e.g. no ``.git``, read-only index), the tree is
+    treated as dirty — the conservative choice that forces a rebuild and a
+    content-derived identity rather than risking reuse of a stale SHA-named
+    wheel.
+    """
+    res = runner([
+        "git", "-C", str(repo_root), "status", "--porcelain",
+        "--no-optional-locks",
+    ])
+    return (not res.ok) or bool(res.stdout.strip())
+
+
+def _source_content_fingerprint(repo_root: str | Path) -> str:
+    """SHA-256 hex digest of the wheel's actual build inputs.
+
+    Hashes ``pyproject.toml`` and every file under ``src/`` (deterministic
+    sorted order; excludes ``__pycache__``/``*.pyc``/``*.egg-info``). This is
+    exactly what ``pip wheel`` packages, so a changed source file — tracked or
+    untracked — changes the fingerprint and thus the wheel identity.
+    """
+    import hashlib
+
+    root = Path(repo_root)
+    h = hashlib.sha256()
+
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        h.update(b"pyproject.toml:")
+        h.update(pyproject.read_bytes())
+
+    src = root / "src"
+    if src.is_dir():
+        for f in sorted(src.rglob("*")):
+            if not f.is_file():
+                continue
+            if "__pycache__" in f.parts or f.suffix == ".pyc":
+                continue
+            if any(part.endswith(".egg-info") for part in f.parts):
+                continue
+            h.update(b"|")
+            h.update(str(f.relative_to(root)).encode("utf-8"))
+            h.update(b":")
+            h.update(f.read_bytes())
+
+    return h.hexdigest()
 
 
 def _volume_exists(profile: str, catalog: str, schema: str, volume: str,
@@ -282,7 +424,7 @@ def _stage_build_source(repo_root: Path, dest: Path) -> None:
     artifacts so a stale in-tree ``*.egg-info`` from the read-only source is not
     carried over. *dest* is recreated fresh on each call.
     """
-    import shutil  # noqa: PLC0415 - stdlib, only needed here
+    import shutil
 
     if dest.exists():
         shutil.rmtree(dest)
@@ -363,7 +505,7 @@ def validate_wheel_contents(wheel_file: str | Path) -> list[str]:
     ``.env`` or the dbt ``target/`` directory.  Returns a list of problems; an
     empty list means the wheel is valid.
     """
-    import zipfile  # noqa: PLC0415 - stdlib, only needed here
+    import zipfile
 
     problems: list[str] = []
     with zipfile.ZipFile(wheel_file, "r") as zf:
@@ -405,7 +547,11 @@ def ensure_versioned_wheel(
     Returns a :class:`WheelDeployResult` (its ``wheel_path`` is the value to
     pass to jobs as ``WHEEL_PATH``).
     """
-    sha = git_sha if git_sha is not None else resolve_git_sha(repo_root, runner=runner)
+    # The wheel identity is the bare git SHA when clean, or SHA + content
+    # fingerprint when the working tree is dirty — so a wheel built from
+    # changed source can never reuse an older SHA-named artifact. Callers may
+    # pass an explicit ``git_sha`` to force a specific identity (used by tests).
+    sha = git_sha if git_sha is not None else resolve_wheel_identity(repo_root, runner=runner)
     wheel_name = versioned_wheel_name(version, sha)
     dest_dir = artifact_dir.rstrip("/")
     wheel_path = f"{dest_dir}/{wheel_name}"

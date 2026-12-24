@@ -85,6 +85,7 @@ sources:
                       - Bus
                       - Medium Vehicle
                       - Heavy Vehicle
+                      - Bicycle
 
           - name: traveled_d_m
             description: Total distance travelled by this vehicle (metres).

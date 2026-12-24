@@ -75,7 +75,13 @@ LAT_MAX: float = 38.1
 LON_MIN: float = 23.6
 LON_MAX: float = 23.9
 SPEED_MIN: float = 0.0
-SPEED_MAX: float = 200.0  # m/s
+# Upper bound on Silver ``speed_ms`` in TRUE metres/second. The parser keeps the
+# source value in km/h (capped at 200 km/h) and the Silver boundary divides by
+# 3.6, so a legitimate Silver ``speed_ms`` never exceeds ~56 m/s (200/3.6). A
+# missing km/h→m/s conversion would instead store the raw km/h value (up to
+# ~200) in the m/s column; this bound catches that regression — 200 km/h-as-m/s
+# far exceeds 75, while real city-traffic m/s stays well below it.
+SPEED_MAX_MS: float = 75.0
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +94,7 @@ def get_silver_schema():  # -> pyspark.sql.types.StructType
     Called lazily so the module can be imported without PySpark installed.
     Raises ``ModuleNotFoundError`` if PySpark is unavailable.
     """
-    from pyspark.sql.types import (  # noqa: PLC0415
+    from pyspark.sql.types import (
         DoubleType,
         IntegerType,
         StringType,

@@ -72,8 +72,9 @@ Connects to Neon from the Databricks driver with ``psycopg`` over TLS
 from __future__ import annotations
 
 import datetime
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Iterable, Iterator
+from typing import TYPE_CHECKING
 
 from traffic_data_elt.databricks.schemas import serving_schema as ss
 from traffic_data_elt.utils import get_logger
@@ -154,14 +155,14 @@ def iter_row_batches(
         yield batch
 
 
-def _spark_row_iter(gold_df: "DataFrame") -> Iterator[tuple]:
+def _spark_row_iter(gold_df: DataFrame) -> Iterator[tuple]:
     """Stream a Spark Gold DataFrame to the driver as ordered row tuples.
 
     Uses ``toLocalIterator`` so only one partition at a time is held on the
     driver — bounded memory, no full ``collect()``.  Columns are projected in
     the serving contract order so tuples line up with the COPY column list.
     """
-    from pyspark.sql import functions as F  # noqa: PLC0415
+    from pyspark.sql import functions as F
 
     ordered = gold_df.select(*[F.col(c) for c in ss.SERVING_COLUMN_NAMES])
     for r in ordered.toLocalIterator():
@@ -247,7 +248,7 @@ def evaluate_validation(
 
 
 def load_gold_to_neon(
-    gold_df: "DataFrame",
+    gold_df: DataFrame,
     conninfo: dict,
     *,
     run_id: str,
@@ -293,7 +294,7 @@ def load_gold_to_neon(
         On connection/DDL/validation/publish failure (staging retained for
         diagnosis; serving table left intact).
     """
-    import psycopg  # noqa: PLC0415
+    import psycopg
 
     if load_mode not in VALID_LOAD_MODES:
         raise NeonLoadError(
@@ -370,28 +371,27 @@ def load_gold_to_neon(
         log.info("staging validation passed for %s", staging_fq)
 
         # ── 4. Publish per load mode (single transaction) ────────────────────
-        with conn.transaction():
-            with conn.cursor() as cur:
-                if load_mode == LOAD_MODE_REPLACE_SNAPSHOT:
-                    # Explicit full refresh — ACCESS EXCLUSIVE lock via TRUNCATE.
-                    cur.execute(f"TRUNCATE {serving_fq};")
-                else:
-                    # Source-scoped replace (default): delete only the source
-                    # files present in this batch, then insert.  Preserves other
-                    # sources; idempotent for reruns of the same source(s).
-                    # INPUT CONTRACT: the batch must contain the COMPLETE current
-                    # trajectory set for every source_file it carries — this
-                    # DELETE removes ALL existing rows for those sources first,
-                    # so a partial subset would drop the omitted trajectories.
-                    cur.execute(
-                        f"DELETE FROM {serving_fq} s "
-                        f"USING (SELECT DISTINCT source_file FROM {staging_fq}) b "
-                        f"WHERE s.source_file = b.source_file;"
-                    )
+        with conn.transaction(), conn.cursor() as cur:
+            if load_mode == LOAD_MODE_REPLACE_SNAPSHOT:
+                # Explicit full refresh — ACCESS EXCLUSIVE lock via TRUNCATE.
+                cur.execute(f"TRUNCATE {serving_fq};")
+            else:
+                # Source-scoped replace (default): delete only the source
+                # files present in this batch, then insert.  Preserves other
+                # sources; idempotent for reruns of the same source(s).
+                # INPUT CONTRACT: the batch must contain the COMPLETE current
+                # trajectory set for every source_file it carries — this
+                # DELETE removes ALL existing rows for those sources first,
+                # so a partial subset would drop the omitted trajectories.
                 cur.execute(
-                    f"INSERT INTO {serving_fq} ({ss.insert_columns_csv()}) "
-                    f"SELECT {ss.insert_columns_csv()} FROM {staging_fq};"
+                    f"DELETE FROM {serving_fq} s "
+                    f"USING (SELECT DISTINCT source_file FROM {staging_fq}) b "
+                    f"WHERE s.source_file = b.source_file;"
                 )
+            cur.execute(
+                f"INSERT INTO {serving_fq} ({ss.insert_columns_csv()}) "
+                f"SELECT {ss.insert_columns_csv()} FROM {staging_fq};"
+            )
         # transaction committed on context-manager exit
 
         with conn.cursor() as cur:
@@ -457,7 +457,7 @@ def measure_storage(conninfo: dict, *, schema: str = ss.SERVING_SCHEMA,
     Returns a dict of ``table_bytes``, ``index_bytes``, ``total_bytes``,
     ``database_bytes``.  Read-only; safe to call after publish.
     """
-    import psycopg  # noqa: PLC0415
+    import psycopg
 
     serving_fq = ss.qualified_serving_table(schema, table)
     out: dict[str, int] = {}
@@ -470,19 +470,3 @@ def measure_storage(conninfo: dict, *, schema: str = ss.SERVING_SCHEMA,
     finally:
         conn.close()
     return out
-
-
-def bytes_per_trajectory(total_bytes: int, row_count: int) -> float:
-    """Bytes per trajectory row (0 when row_count is 0)."""
-    return total_bytes / row_count if row_count else 0.0
-
-
-def project_full_storage(total_bytes: int, row_count: int, target_rows: int = 500_000) -> int:
-    """Project total serving bytes for *target_rows* using the fixture baseline.
-
-    Linear projection from the measured fixture — labelled a projection by the
-    caller, not a guarantee.
-    """
-    if row_count <= 0:
-        return 0
-    return round(total_bytes / row_count * target_rows)

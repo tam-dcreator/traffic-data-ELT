@@ -24,8 +24,8 @@ from urllib.parse import urlparse
 from traffic_data_elt.config import AwsConfig
 from traffic_data_elt.databricks.bootstrap import (
     CommandRunner,
-    default_command_runner,
     _databricks_argv,
+    default_command_runner,
 )
 from traffic_data_elt.utils import get_logger
 
@@ -142,8 +142,8 @@ def inspect_bronze_object(
     A retry of the ingest task must not re-transfer ~15 GB when a valid object
     already exists.
     """
-    import boto3  # noqa: PLC0415
-    from botocore.exceptions import ClientError  # noqa: PLC0415
+    import boto3
+    from botocore.exceptions import ClientError
 
     client = s3_client or boto3.client("s3", region_name=region)
     try:
@@ -263,9 +263,27 @@ def _assert_no_secrets(params: dict[str, str]) -> dict[str, str]:
 def silver_job_params(
     wheel_path: str, bucket: str, bronze_key: str, silver_output_path: str,
     *, uc_catalog: str, uc_schema: str, uc_volume: str,
+    silver_run_id: str | None = None,
+    silver_max_reject_fraction: float | str | None = None,
+    approx_total_rows: int | str | None = None,
+    approx_bytes_per_row: int | str | None = None,
 ) -> dict[str, str]:
-    """Build Silver notebook parameters (production: no fixture counts)."""
-    return _assert_no_secrets({
+    """Build Silver notebook parameters (production: no fixture counts).
+
+    ``silver_output_path`` MUST be a run-versioned Silver prefix
+    (e.g. ``AwsConfig.silver_run_root(run_id)``), never the canonical
+    ``.../trajectories/`` directory, so a partial/failed run cannot corrupt the
+    current snapshot. ``silver_run_id`` is forwarded so the notebook uses the
+    same id for its UC volume run directory and observability stamping.
+
+    ``silver_max_reject_fraction`` (when set) is forwarded as the non-secret
+    ``SILVER_MAX_REJECT_FRACTION`` data-quality gate — the maximum tolerated
+    fraction of row-value failures before the Silver run fails. The optional
+    ``approx_total_rows`` / ``approx_bytes_per_row`` passthroughs size the
+    writer's Parquet-object merge backstop (``APPROX_TOTAL_ROWS`` /
+    ``APPROX_BYTES_PER_ROW``); each is omitted when ``None``.
+    """
+    params = {
         "WHEEL_PATH": wheel_path,
         "S3_BUCKET": bucket,
         "BRONZE_KEY": bronze_key,
@@ -273,7 +291,16 @@ def silver_job_params(
         "UC_CATALOG": uc_catalog,
         "UC_SCHEMA": uc_schema,
         "UC_VOLUME": uc_volume,
-    })
+    }
+    if silver_run_id:
+        params["SILVER_RUN_ID"] = silver_run_id
+    if silver_max_reject_fraction is not None:
+        params["SILVER_MAX_REJECT_FRACTION"] = str(silver_max_reject_fraction)
+    if approx_total_rows is not None:
+        params["APPROX_TOTAL_ROWS"] = str(approx_total_rows)
+    if approx_bytes_per_row is not None:
+        params["APPROX_BYTES_PER_ROW"] = str(approx_bytes_per_row)
+    return _assert_no_secrets(params)
 
 
 def gold_job_params(
@@ -365,3 +392,161 @@ def evaluate_neon_production(
     check("neon_frames_eq_gold", neon_frame_sum == gold_frame_sum)
     check("grain_unique", distinct_grain == neon_row_count)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Silver run promotion + retention (run-versioned prefix model)
+# ---------------------------------------------------------------------------
+#
+# Each production Silver run writes to an immutable run prefix
+# ``silver/[env/]pneuma/trajectories/runs/<run_id>/``. Promotion is the act of
+# pointing the tiny ``_CURRENT`` control object at the validated run_id — NOT a
+# copy/rewrite of the Silver data (a billion-row rewrite would double S3 I/O
+# and is exactly what this design avoids). Gold is handed the explicit run
+# prefix directly, so ``_CURRENT`` is an observability/future-run pointer, not
+# a gate the pipeline depends on.
+#
+# These helpers are deliberately boto3-based and accept an injectable S3 client
+# so they unit-test with a fake. They never touch the Silver Parquet data
+# itself.
+
+
+def write_silver_current(
+    aws: AwsConfig, run_id: str, *, s3_client=None, region: str | None = None,
+) -> str:
+    """Promote *run_id* by writing the tiny ``_CURRENT`` control object.
+
+    Writes a single small object (the run_id plus its full s3:// path) to
+    ``silver/[env/]pneuma/trajectories/_CURRENT``. This is the ONLY mutation
+    promotion performs — the Silver Parquet snapshot is never copied or
+    rewritten. The previous ``_CURRENT`` is overwritten atomically by S3.
+
+    Returns the S3 URI of the control object written.
+    """
+    if not run_id:
+        raise ValueError("run_id is required to promote a Silver run")
+    import boto3
+
+    client = s3_client or boto3.client("s3", region_name=region or aws.region)
+    run_path = aws.silver_run_root(run_id)
+    body = f"{run_id}\n{run_path}\n".encode()
+    key = aws.silver_current_key()
+    client.put_object(Bucket=aws.bucket, Key=key, Body=body)
+    log.info("promoted Silver run %s → %s", run_id, aws.silver_current_uri())
+    return aws.silver_current_uri()
+
+
+def read_silver_current(
+    aws: AwsConfig, *, s3_client=None, region: str | None = None,
+) -> str | None:
+    """Return the currently-promoted Silver ``run_id`` from ``_CURRENT``, or None.
+
+    Reads the tiny ``_CURRENT`` control object. Returns the run_id on the first
+    line of its body. Returns ``None`` when the object does not exist (no run
+    has been promoted yet). Never raises on a missing object.
+    """
+    import boto3
+    from botocore.exceptions import ClientError
+
+    client = s3_client or boto3.client("s3", region_name=region or aws.region)
+    key = aws.silver_current_key()
+    try:
+        obj = client.get_object(Bucket=aws.bucket, Key=key)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return None
+        raise
+    body = obj["Body"].read().decode("utf-8").strip()
+    if not body:
+        return None
+    # First line is the run_id; the optional second line is the full run path.
+    return body.splitlines()[0].strip() or None
+
+
+def resolve_keep_run_id(
+    cfg: dict | None, aws: AwsConfig, *, s3_client=None, region: str | None = None,
+) -> str | None:
+    """Resolve the Silver run_id that cleanup must retain.
+
+    Prefers the run this DAG just promoted — ``cfg["silver_run_id"]`` — so the
+    explicit in-flight value wins in a real full run. Falls back to the
+    persisted ``_CURRENT`` control object so cleanup is also runnable
+    standalone (an Airflow UI single-task test, or a manual tidy-up) without
+    an upstream XCom. Returns ``None`` when neither is available — the caller
+    then skips cleanup rather than deleting blindly (or crashing with a
+    cryptic NoneType error).
+    """
+    keep = None
+    if isinstance(cfg, dict):
+        keep = cfg.get("silver_run_id")
+    if not keep:
+        try:
+            keep = read_silver_current(aws, s3_client=s3_client, region=region)
+        except Exception as exc:  # noqa: BLE001 — never let a read failure crash cleanup
+            log.warning("could not read _CURRENT while resolving keep run: %s", exc)
+            keep = None
+    return keep
+
+
+def cleanup_old_silver_runs(
+    aws: AwsConfig, keep_run_id: str, *, s3_client=None, region: str | None = None,
+) -> list[str]:
+    """Delete every Silver run prefix under ``runs/`` except *keep_run_id*.
+
+    Lists the ``runs/`` "directory" (CommonPrefixes with ``/`` delimiter) and
+    removes ALL objects under every run prefix whose run_id is not
+    *keep_run_id*. This clears both the previous successful snapshot and any
+    failed/incomplete run prefixes from this session's retries in a single,
+    deterministic pass — without rewriting the retained run.
+
+    Safe to call when only one run exists (no-op). Never touches the
+    ``_CURRENT`` control object (it is a sibling of ``runs/``, not inside it).
+    Never deletes across the test/prod env boundary: the listing is scoped to
+    the production ``runs/`` prefix (or the test one when *aws* is built with
+    ``env="test"``).
+
+    Returns the list of removed run_ids.
+    """
+    if not keep_run_id:
+        raise ValueError("keep_run_id is required (the promoted run is retained)")
+
+    import boto3
+
+    client = s3_client or boto3.client("s3", region_name=region or aws.region)
+    runs_prefix = aws.silver_key("runs") + "/"
+    paginator = client.get_paginator("list_objects_v2")
+
+    # 1. Discover run prefixes (CommonPrefixes via delimiter).
+    run_ids: list[str] = []
+    for page in paginator.paginate(Bucket=aws.bucket, Prefix=runs_prefix, Delimiter="/"):
+        for cp in page.get("CommonPrefixes", []) or []:
+            sub = cp.get("Prefix", "")
+            # sub looks like "silver/pneuma/trajectories/runs/<run_id>/"
+            rid = sub[len(runs_prefix):].rstrip("/")
+            if rid and rid != keep_run_id:
+                run_ids.append(rid)
+
+    removed: list[str] = []
+    for rid in run_ids:
+        prefix = f"{runs_prefix}{rid}/"
+        # 2. Delete every object under this run prefix.
+        keys: list[dict[str, str]] = []
+        for page in paginator.paginate(Bucket=aws.bucket, Prefix=prefix):
+            for obj in page.get("Contents", []) or []:
+                keys.append({"Key": obj["Key"]})
+        if not keys:
+            continue
+        # Batch delete (S3 supports up to 1000 per request).
+        for i in range(0, len(keys), 1000):
+            client.delete_objects(
+                Bucket=aws.bucket, Delete={"Objects": keys[i:i + 1000]}
+            )
+        removed.append(rid)
+        log.info("removed old/failed Silver run prefix: %s (%d object(s))", rid, len(keys))
+
+    if not removed:
+        log.info("no old Silver run prefixes to clean up (keeping %s)", keep_run_id)
+    else:
+        log.info("Silver run cleanup done: kept %s, removed %d run(s)", keep_run_id, len(removed))
+    return removed

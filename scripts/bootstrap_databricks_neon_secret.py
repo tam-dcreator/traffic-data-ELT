@@ -24,8 +24,13 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
+
+from traffic_data_elt.databricks.bootstrap import (
+    CommandResult,
+    databricks_argv,
+    default_command_runner,
+)
 
 
 def _read_password(env_file: str, var: str = "NEON_DB_PASSWORD") -> str:
@@ -33,30 +38,28 @@ def _read_password(env_file: str, var: str = "NEON_DB_PASSWORD") -> str:
     if not os.path.exists(env_file):
         raise FileNotFoundError(f"env file not found: {env_file}")
     # Minimal parser (avoid importing dotenv into os.environ for a secret).
-    for line in open(env_file):
-        line = line.rstrip("\n")
-        if line.startswith(f"{var}="):
-            v = line.split("=", 1)[1].strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-                v = v[1:-1]
-            return v
+    with open(env_file, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.rstrip("\n")
+            if line.startswith(f"{var}="):
+                v = line.split("=", 1)[1].strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                return v
     raise KeyError(f"{var} not found in {env_file}")
 
 
-def _db(profile: str, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
+def _db(profile: str, *args: str, stdin: str | None = None) -> CommandResult:
     """Run the databricks CLI for *profile*.
 
-    ``DATABRICKS_HOST`` is unset for the child so a stray env value cannot
-    override the chosen profile.
+    Delegates to the shared :func:`default_command_runner` (which strips
+    ``DATABRICKS_HOST`` and never raises on non-zero exit) and the shared
+    :func:`databricks_argv` profile-convention builder, so the secret path uses
+    exactly the same execution seam as the rest of the bootstrap. The secret is
+    passed via ``stdin`` — never argv, never logs.
     """
-    env = dict(os.environ)
-    env.pop("DATABRICKS_HOST", None)
-    # The implicit [DEFAULT] profile is selected by omitting --profile; passing
-    # "--profile DEFAULT" fails to resolve on the Databricks CLI.
-    prefix = [] if profile.upper() in ("", "DEFAULT") else ["--profile", profile]
-    return subprocess.run(
-        ["databricks", *prefix, *args],
-        input=stdin, capture_output=True, text=True, env=env, timeout=120,
+    return default_command_runner(
+        databricks_argv(profile, *args), timeout=120, stdin=stdin
     )
 
 

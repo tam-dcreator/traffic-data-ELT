@@ -160,14 +160,14 @@ The same `profiles.yml` serves both contexts using `env_var()` with defaults.
 
 ## V1 vs V2 Comparison
 
-| Aspect | V1 | V2 (planned) |
+| Aspect | V1 | V2 |
 |--------|----|----|
-| Source | Local pNEUMA sample CSV | Full dataset from Zenodo |
-| Storage | PostgreSQL | S3 + Cloud PostgreSQL |
-| Processing | Python + dbt | Spark/Databricks + dbt |
-| Scale | ~1 file, ~1M frames | ~500GB, billions of frames |
-| Orchestrator | Airflow (LocalExecutor) | Airflow (CeleryExecutor or managed) |
-| dbt project | `dbt/traffic_dwh` | Same project, different target |
-| Infrastructure | Docker Compose | Terraform / cloud-native |
+| Source | Local pNEUMA sample CSV | Full ~15.76 GB archive from Zenodo |
+| Storage | PostgreSQL | S3 (Bronze/Silver/Gold) + Neon PostgreSQL (serving) |
+| Processing | Python + dbt | Databricks/Spark + dbt |
+| Scale | ~1 file, ~1M frames | full multi-CSV archive |
+| Orchestrator | Airflow (LocalExecutor) | Local Airflow (triggers Databricks jobs) |
+| dbt project | `dbt/traffic_dwh` | Same project, `v2_<branch>` target |
+| Infrastructure | Docker Compose | AWS CLI + Databricks CLI + Neon CLI (sample IAM/S3 configs under `v2_cloud/aws/`) |
 
 The shared dbt project and Python package are designed to work in both environments with configuration-only changes.

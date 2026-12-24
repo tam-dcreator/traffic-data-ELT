@@ -1,0 +1,36 @@
+name: CI
+
+# Quality gates for the traffic_data_ELT monorepo: Ruff lint + the full unit
+# test suite. Integration tests (live AWS / Databricks / Neon / Spark) skip
+# automatically when their environment variables are absent, so they are safe
+# to run here without credentials.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install project (with dev extras)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # Lint gate — fails the build on any Ruff finding.
+      - name: Ruff lint
+        run: ruff check .
+
+      # Test gate — full pytest run. Integration tests self-skip without creds.
+      - name: Pytest
+        run: pytest -q

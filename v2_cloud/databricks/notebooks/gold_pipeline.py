@@ -6,7 +6,9 @@
 # MAGIC
 # MAGIC **Flow:**
 # MAGIC ```
-# MAGIC S3 Silver frame Parquet  (SILVER_INPUT_PATH)
+# MAGIC S3 Silver frame Parquet  (SILVER_INPUT_PATH = the run's _passing/ child,
+# MAGIC                            NOT the run root — the root is a container of
+# MAGIC                            _passing/ / _failed/ / _diagnostics/ / _all/)
 # MAGIC     ↓  spark.read.parquet (UC external location — no boto3, no keys)
 # MAGIC     ↓  build_trajectory_summary(...)  — Spark impl of V1
 # MAGIC     ↓                                   int_vehicle_trajectory_summary

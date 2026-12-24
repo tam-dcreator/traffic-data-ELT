@@ -18,11 +18,9 @@ from traffic_data_elt.databricks.neon_loader import (
     VALID_LOAD_MODES,
     NeonLoadResult,
     build_insert_sql,
-    bytes_per_trajectory,
     copy_sql,
     evaluate_validation,
     iter_row_batches,
-    project_full_storage,
 )
 from traffic_data_elt.databricks.schemas import serving_schema as ss
 
@@ -189,23 +187,6 @@ class TestEvaluateValidationFixtureExpectations:
         )
         assert not ok
         assert detail["expected_frame_sum"][1] is False
-
-
-class TestStorageMath:
-    def test_bytes_per_trajectory(self):
-        assert bytes_per_trajectory(262144, 922) == 262144 / 922
-
-    def test_bytes_per_trajectory_zero_rows(self):
-        assert bytes_per_trajectory(262144, 0) == 0.0
-
-    def test_project_full_storage_linear(self):
-        assert project_full_storage(262144, 922, 500_000) == round(262144 / 922 * 500_000)
-
-    def test_project_full_storage_zero_rows(self):
-        assert project_full_storage(262144, 0) == 0
-
-    def test_project_default_target_is_500k(self):
-        assert project_full_storage(922, 922) == 500_000
 
 
 class TestNeonLoadResult:

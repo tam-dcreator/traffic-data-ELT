@@ -174,6 +174,7 @@ _EXPECTED_TASKS = {
     "run_full_gold", "validate_gold",
     "load_neon_production", "validate_neon_production",
     "run_dbt_v2_production", "validate_dbt_production",
+    "cleanup_old_silver_runs",
     "drop_v2_temp_volume", "verify_v2_temp_removed", "pipeline_success",
 }
 
@@ -231,13 +232,18 @@ class TestDagStructure:
 
     def test_cleanup_downstream_of_dbt_validation(self, dag_capture):
         capture, _ = dag_capture
-        assert self._edge(capture, "validate_dbt_production", "drop_v2_temp_volume")
+        # Silver run retention runs after the whole pipeline succeeds (so a
+        # failure midway leaves the previous good snapshot + the failed run in
+        # place for diagnosis), before the v2_temp teardown.
+        assert self._edge(capture, "validate_dbt_production", "cleanup_old_silver_runs")
+        assert self._edge(capture, "cleanup_old_silver_runs", "drop_v2_temp_volume")
         assert self._edge(capture, "drop_v2_temp_volume", "verify_v2_temp_removed")
         assert self._edge(capture, "verify_v2_temp_removed", "pipeline_success")
 
     def test_cleanup_uses_all_success(self, dag_capture):
         capture, _ = dag_capture
-        for t in ("drop_v2_temp_volume", "verify_v2_temp_removed", "pipeline_success"):
+        for t in ("cleanup_old_silver_runs", "drop_v2_temp_volume",
+                  "verify_v2_temp_removed", "pipeline_success"):
             assert capture.tasks[t]["trigger_rule"] == "all_success", t
 
 

@@ -16,7 +16,7 @@ def _require(name: str) -> str:
     """Return the value of an environment variable or raise clearly."""
     value = os.environ.get(name)
     if not value:
-        raise EnvironmentError(
+        raise OSError(
             f"Required environment variable '{name}' is not set. "
             "Copy .env.example to .env and fill in real values."
         )
@@ -107,7 +107,7 @@ class AwsConfig:
     http_chunk_bytes: int = _DEFAULT_HTTP_CHUNK_BYTES
 
     @classmethod
-    def from_env(cls, dotenv_path: str = "v2_cloud/.env") -> "AwsConfig":
+    def from_env(cls, dotenv_path: str = "v2_cloud/.env") -> AwsConfig:
         """Build AwsConfig from the current process environment.
 
         Attempts to load *dotenv_path* before reading env vars so that
@@ -150,7 +150,7 @@ class AwsConfig:
                 load_dotenv(dotenv_path, override=False)
         except ImportError:
             print("Python-dotenv not installed,using system env variables")
-            pass  # python-dotenv not installed; rely on ambient environment
+            # python-dotenv not installed; rely on ambient environment
 
         return cls(
             region=_require("AWS_REGION"),
@@ -183,26 +183,60 @@ class AwsConfig:
         )
 
     # ── S3 object keys (LAYER + DATA + extra parts) ───────────────────────────
-    def bronze_key(self, *parts: str) -> str:
-        """Construct an S3 object key under ``<bronze_layer>/<bronze_data>``.
+    def bronze_key(self, *parts: str, env: str | None = None) -> str:
+        """Construct an S3 object key under ``<bronze_layer>/[env/]<bronze_data>``.
 
-        Example: ``bronze_key("pnemas.zip")`` → ``"bronze/pneuma/pnemas.zip"``.
+        Examples::
+
+            bronze_key("pnemas.zip")              → "bronze/pneuma/pnemas.zip"
+            bronze_key("x.zip", env="test")       → "bronze/test/pneuma/x.zip"
+
+        The optional *env* segment sits between the layer and data prefixes, so
+        test artefacts are siblings of production Bronze objects. Bronze is read
+        as a single explicit object (not a recursive scan), so this is mainly for
+        consistency and tidy separation rather than avoiding a read overlap.
         """
-        return self._build_key(self.bronze_layer_prefix, self.bronze_data_prefix, *parts)
+        return self._build_key(
+            self.bronze_layer_prefix, env, self.bronze_data_prefix, *parts
+        )
 
-    def silver_key(self, *parts: str) -> str:
-        """Construct an S3 object key under ``<silver_layer>/<silver_data>``.
+    def silver_key(self, *parts: str, env: str | None = None) -> str:
+        """Construct an S3 object key under ``<silver_layer>/[env/]<silver_data>``.
 
-        Example: ``silver_key()`` → ``"silver/pneuma/trajectories"``.
+        Examples::
+
+            silver_key()                    → "silver/pneuma/trajectories"
+            silver_key(env="test")          → "silver/test/pneuma/trajectories"
+
+        Test/prod isolation
+        -------------------
+        When *env* is given (e.g. ``"test"``) the environment segment is placed
+        **directly after the layer prefix and before the data prefix**, making
+        test output a *sibling* of production data rather than a child of the
+        production leaf. A recursive Spark read of the production Silver root
+        (``silver/pneuma/trajectories``) therefore can never glob the test
+        subtree (``silver/test/pneuma/trajectories``). Production omits *env*
+        so its paths stay exactly as before.
         """
-        return self._build_key(self.silver_layer_prefix, self.silver_data_prefix, *parts)
+        return self._build_key(
+            self.silver_layer_prefix, env, self.silver_data_prefix, *parts
+        )
 
-    def gold_key(self, *parts: str) -> str:
-        """Construct an S3 object key under ``<gold_layer>/<gold_data>``.
+    def gold_key(self, *parts: str, env: str | None = None) -> str:
+        """Construct an S3 object key under ``<gold_layer>/[env/]<gold_data>``.
 
-        Example: ``gold_key()`` → ``"gold/pneuma/trajectory_summary"``.
+        Examples::
+
+            gold_key()             → "gold/pneuma/trajectory_summary"
+            gold_key(env="test")   → "gold/test/pneuma/trajectory_summary"
+
+        See :meth:`silver_key` for the test/prod isolation rationale — the
+        *env* segment sits between the layer prefix and the data prefix so
+        test data is a sibling of, never nested under, production data.
         """
-        return self._build_key(self.gold_layer_prefix, self.gold_data_prefix, *parts)
+        return self._build_key(
+            self.gold_layer_prefix, env, self.gold_data_prefix, *parts
+        )
 
     # ── Canonical s3:// roots (single source of path composition) ─────────────
     def s3_uri(self, key: str) -> str:
@@ -213,15 +247,96 @@ class AwsConfig:
         """Full ``s3://`` root for Bronze data, e.g. ``s3://<bucket>/bronze/pneuma``."""
         return self.s3_uri(self.bronze_key(*parts))
 
-    def silver_root(self, *parts: str) -> str:
+    def silver_root(self, *parts: str, env: str | None = None) -> str:
         """Full ``s3://`` root for Silver data,
-        e.g. ``s3://<bucket>/silver/pneuma/trajectories``."""
-        return self.s3_uri(self.silver_key(*parts))
+        e.g. ``s3://<bucket>/silver/pneuma/trajectories``.
 
-    def gold_root(self, *parts: str) -> str:
+        Pass ``env="test"`` for the isolated sibling test root
+        (``s3://<bucket>/silver/test/pneuma/trajectories``)."""
+        return self.s3_uri(self.silver_key(*parts, env=env))
+
+    def gold_root(self, *parts: str, env: str | None = None) -> str:
         """Full ``s3://`` root for Gold data,
-        e.g. ``s3://<bucket>/gold/pneuma/trajectory_summary``."""
-        return self.s3_uri(self.gold_key(*parts))
+        e.g. ``s3://<bucket>/gold/pneuma/trajectory_summary``.
+
+        Pass ``env="test"`` for the isolated sibling test root
+        (``s3://<bucket>/gold/test/pneuma/trajectory_summary``)."""
+        return self.s3_uri(self.gold_key(*parts, env=env))
+
+    # ── Run-versioned Silver prefixes ─────────────────────────────────────────
+    # A production Silver run writes to an immutable, run-scoped prefix under the
+    # data root: ``silver/[env/]pneuma/trajectories/runs/<run_id>/``. Each run is
+    # a self-contained snapshot; Gold reads exactly one validated run prefix
+    # (never the parent ``.../trajectories/`` directory, which could otherwise
+    # glob partial runs, previous runs, the ``_CURRENT`` control object, or the
+    # sibling ``test`` env). ``runs`` sits *inside* the data leaf on purpose so
+    # the test/prod env isolation (env segment before the data prefix) still
+    # applies unchanged.
+
+    def silver_run_key(self, run_id: str, *parts: str, env: str | None = None) -> str:
+        """S3 key for a run-scoped Silver prefix.
+
+        ``silver_run_key("abc123")`` → ``"silver/pneuma/trajectories/runs/abc123"``.
+        """
+        if not run_id:
+            raise ValueError("run_id is required for a Silver run prefix")
+        return self.silver_key("runs", run_id, *parts, env=env)
+
+    def silver_run_root(self, run_id: str, *parts: str, env: str | None = None) -> str:
+        """Full ``s3://`` root for a run-scoped Silver prefix.
+
+        ``silver_run_root("abc123")`` →
+        ``"s3://<bucket>/silver/pneuma/trajectories/runs/abc123"``.
+
+        NOTE: the run root is a CONTAINER, never an authoritative dataset. The
+        three-way split writes to CHILDREN of this root (``_passing/``,
+        ``_failed/``, ``_diagnostics/``) plus the ``_all/`` staging child, so no
+        write ever overwrites the run root itself (an in-place overwrite of this
+        directory would wipe its children — the bug that corrupted _failed/ and
+        _diagnostics/). Gold reads :meth:`silver_passing_root`, not this root.
+        """
+        return self.s3_uri(self.silver_run_key(run_id, *parts, env=env))
+
+    def silver_staging_root(self, run_id: str, env: str | None = None) -> str:
+        """Full ``s3://`` root for the run's ``_all/`` staging child.
+
+        ``write_silver`` writes the full parsed dataset here (``runs/<id>/_all/``);
+        ``validate_silver`` reads it and writes the split children. Underscore-
+        prefixed so Gold/pyarrow ignore it; cleaned after a successful split to
+        reclaim storage.
+
+        ``silver_staging_root("abc123")`` →
+        ``"s3://<bucket>/silver/pneuma/trajectories/runs/abc123/_all"``.
+        """
+        return self.s3_uri(self.silver_run_key(run_id, "_all", env=env))
+
+    def silver_passing_root(self, run_id: str, env: str | None = None) -> str:
+        """Full ``s3://`` root for the run's AUTHORITATIVE passing dataset.
+
+        This is the ``_passing/`` child Gold reads — rows that passed every
+        row-value check. It is a child of the run root (never the run root
+        itself), so writing it cannot overwrite the sibling ``_failed/`` /
+        ``_diagnostics/`` / ``_all/`` children.
+
+        ``silver_passing_root("abc123")`` →
+        ``"s3://<bucket>/silver/pneuma/trajectories/runs/abc123/_passing"``.
+        """
+        return self.s3_uri(self.silver_run_key(run_id, "_passing", env=env))
+
+    def silver_current_key(self, env: str | None = None) -> str:
+        """S3 key of the tiny ``_CURRENT`` control object naming the promoted run.
+
+        ``silver_current_key()`` → ``"silver/pneuma/trajectories/_CURRENT"``.
+
+        It holds the ``run_id`` (or full run path) of the last successfully
+        promoted Silver snapshot. It is a single small object, never Parquet, so
+        Gold must read the explicit run prefix and never the parent directory.
+        """
+        return self.silver_key("_CURRENT", env=env)
+
+    def silver_current_uri(self, env: str | None = None) -> str:
+        """Full ``s3://`` URI of the ``_CURRENT`` control object."""
+        return self.s3_uri(self.silver_current_key(env=env))
 
     def _build_key(self, *parts: str) -> str:
         """Construct an S3 key from ordered path parts.
@@ -283,7 +398,7 @@ class BronzeTransferConfig:
 
     @property
     def part_size_bytes(self) -> int:
-        """Part size in bytes (``part_size_mib`` × 1 MiB)."""
+        """Part size in bytes (``part_size_mib`` * 1 MiB)."""
         return self.part_size_mib * 1024 * 1024
 
     @classmethod
@@ -351,7 +466,7 @@ class NeonConfig:
     sslmode: str = "require"
 
     @classmethod
-    def from_env(cls, dotenv_path: str = "v2_cloud/.env") -> "NeonConfig":
+    def from_env(cls, dotenv_path: str = "v2_cloud/.env") -> NeonConfig:
         """Build NeonConfig from the environment (loads ``v2_cloud/.env``).
 
         Required:
@@ -374,7 +489,7 @@ class NeonConfig:
                 load_dotenv(dotenv_path, override=False)
         except ImportError:
             print("Python-dotenv not installed,using system env variables")
-            pass  # python-dotenv not installed; rely on ambient environment
+            # python-dotenv not installed; rely on ambient environment
 
         return cls(
             host=_require("NEON_DB_HOST"),
@@ -423,7 +538,7 @@ class Settings:
     ingestion: IngestionConfig
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         """Build Settings from the current process environment."""
         warehouse = WarehouseConfig(
             host=_optional("TRAFFIC_DB_HOST", "postgres"),

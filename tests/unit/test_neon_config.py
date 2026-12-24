@@ -9,7 +9,6 @@ import pytest
 
 from traffic_data_elt.config import NeonConfig
 
-
 # Synthetic (non-account) values — never a real Neon endpoint/host.
 _SYNTH_HOST = "ep-synthetic-example-pooler.region.aws.neon.tech"
 

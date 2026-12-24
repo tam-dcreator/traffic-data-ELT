@@ -31,3 +31,9 @@ repos:
       - id: ruff
         args: [--fix]
         stages: [pre-commit]
+        # Databricks notebooks use cell magics (%pip, # MAGIC, # COMMAND) that
+        # are not valid Python. pyproject.toml already excludes them from
+        # `ruff check`; mirror that here so pre-commit does not pass the
+        # notebook paths to ruff (ruff's --force-exclude is bypassed when a
+        # path is passed explicitly by pre-commit).
+        exclude: ^v2_cloud/databricks/notebooks/

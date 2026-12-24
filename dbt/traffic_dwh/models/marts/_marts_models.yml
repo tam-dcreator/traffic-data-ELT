@@ -31,6 +31,7 @@ models:
                   - bus
                   - medium vehicle
                   - heavy vehicle
+                  - bicycle
 
       - name: frame_count
         description: Number of frame observations for this trajectory.
