@@ -106,6 +106,8 @@ def _make_spark_mock(
     speed_over: int = 0,
     coord_oob: int = 0,
     negative_speed: int = 0,
+    bad_vehicle_type: int = 0,
+    nan_avg_speed: int = 0,
     failed_count: int | None = None,
     suspicious_count: int = 0,
     distinct_source_files: int = 0,
@@ -121,8 +123,10 @@ def _make_spark_mock(
       4. speed_over          (speed_ms > SPEED_MAX_MS)
       5. coord_oob           (lat/lon out of bounds)
       6. negative_speed      (speed_ms < SPEED_MIN)
-      7. is_failed           (speed_over | coord_oob | neg_speed)
-      8. suspicious          (speed_ms > 150/3.6 | avg_speed_ms > 100/3.6)
+      7. bad_vehicle_type    (vehicle_type in BAD_VEHICLE_TYPES)
+      8. nan_avg_speed       (isnan(avg_speed_ms))
+      9. is_failed           (speed_over | coord_oob | neg_speed | bad_vehicle_type | nan_avg_speed)
+     10. suspicious          (speed_ms > 150/3.6 | avg_speed_ms > 100/3.6)
 
     The three split writes call ``df.filter(...).write...`` (NOT ``.count()``)
     so they do not consume side_effect entries.
@@ -162,6 +166,8 @@ def _make_spark_mock(
         speed_over,
         coord_oob,
         negative_speed,
+        bad_vehicle_type,
+        nan_avg_speed,
         failed_count,
         suspicious_count,
     ])
@@ -179,13 +185,20 @@ def _make_spark_mock(
     write_chain.mode.return_value = write_chain
     write_chain.option.return_value = write_chain
 
-    def _parquet(path):
+    def _record_write(path):
+        # _failed/ and PASSING are Parquet; _diagnostics/ is CSV (header,
+        # single file). Both land here; the diagnostics failure is injected on
+        # the _diagnostics/ path regardless of writer method.
         written_paths.append(path)
         if diagnostics_write_error is not None and path.endswith("/_diagnostics/"):
             raise diagnostics_write_error
 
-    write_chain.parquet = MagicMock(side_effect=_parquet)
+    write_chain.parquet = MagicMock(side_effect=_record_write)
+    write_chain.csv = MagicMock(side_effect=_record_write)
     filter_result.write = write_chain
+    # The diagnostics write inserts a .coalesce(1) before .write; coalesce must
+    # return an object whose .write is the same recording chain.
+    filter_result.coalesce.return_value = filter_result
     df.filter.return_value = filter_result
 
     # distinct source_file count: df.select("source_file").distinct().count()
@@ -382,8 +395,11 @@ class TestFractionalGate:
         assert result.passed, f"Expected PASS, got: {result.failed_checks}"
         assert result.failed_row_count == 732
         assert result.speed_over_count == 732
-        # The passing rewrite targets the run prefix; siblings are underscored.
-        assert "s3://b/silver/runs/r1/" in spark._written_paths
+        # Passing goes to the _passing/ CHILD (not the run root), so the run
+        # root is never overwritten and the sibling children survive.
+        assert "s3://b/silver/runs/r1/_passing/" in spark._written_paths
+        assert "s3://b/silver/runs/r1/" not in spark._written_paths
+        assert result.passing_split_path == "s3://b/silver/runs/r1/_passing/"
         assert result.failed_split_path == "s3://b/silver/runs/r1/_failed/"
 
     def test_failed_fraction_above_threshold_fails(self):
@@ -446,20 +462,79 @@ class TestFractionalGate:
         assert result.failed_row_count == 6
         assert result.passed
 
+    def test_bad_vehicle_type_counted_and_quarantined(self):
+        """undefined/pedestrian rows are a row-value failure feeding the gate."""
+        spark = _make_spark_mock(
+            row_count=10_000,
+            bad_vehicle_type=40,       # undefined/pedestrian rows
+            failed_count=40,           # they are the only failures
+        )
+        result = validate_silver(spark, "s3://b/silver/runs/r1/")
+        assert result.bad_vehicle_type_count == 40
+        assert result.failed_row_count == 40
+        # 40 / 10,000 = 0.4% < default 1% budget → quarantined, run still passes.
+        assert result.passed
+        # The within-budget check message surfaces the per-reason breakdown.
+        assert any(
+            "bad_vehicle_type=40" in c for c in result.passed_checks
+        ), result.passed_checks
+
+    def test_bad_vehicle_type_over_budget_fails(self):
+        """A large fraction of bad vehicle_type rows trips the reject gate."""
+        spark = _make_spark_mock(
+            row_count=10_000,
+            bad_vehicle_type=500,      # 5% > default 1%
+            failed_count=500,
+        )
+        result = validate_silver(spark, "s3://b/silver/runs/r1/")
+        assert result.bad_vehicle_type_count == 500
+        assert not result.passed
+        assert any("reject fraction" in c.lower() for c in result.failed_checks)
+
+    def test_nan_avg_speed_quarantined_within_budget(self):
+        """Single-frame tracks have NaN avg_speed_ms (0/0); they are quarantined
+        to _failed/ but within the 1% budget so the run still passes."""
+        spark = _make_spark_mock(
+            row_count=50_000,
+            nan_avg_speed=10,   # 0.02% << 1% budget
+            failed_count=10,
+        )
+        result = validate_silver(spark, "s3://b/silver/runs/r1/")
+        assert result.nan_avg_speed_count == 10
+        assert result.failed_row_count == 10
+        assert result.passed
+        assert any("nan_avg_speed=10" in c for c in result.passed_checks)
+
+    def test_nan_avg_speed_over_budget_fails(self):
+        spark = _make_spark_mock(
+            row_count=1_000,
+            nan_avg_speed=200,  # 20% > 1%
+            failed_count=200,
+        )
+        result = validate_silver(spark, "s3://b/silver/runs/r1/")
+        assert not result.passed
+        assert result.nan_avg_speed_count == 200
+
 
 # ---------------------------------------------------------------------------
 # validate_silver — three-way split writes
 # ---------------------------------------------------------------------------
 
 class TestThreeWaySplit:
-    def test_passing_rewrites_run_prefix_and_siblings_underscored(self):
+    def test_passing_and_siblings_are_children_run_root_never_written(self):
+        """All three datasets are CHILDREN of the run root; the run root itself
+        is never written — so no write overwrites another's directory (the
+        parent/child-overwrite bug that wiped _failed/ and _diagnostics/)."""
         spark = _make_spark_mock(row_count=1_000, speed_over=2, failed_count=2)
         result = validate_silver(spark, "s3://b/silver/runs/r1/")
         paths = spark._written_paths
-        # Three writes: _failed/, _diagnostics/, then the run prefix (passing).
+        # Three split writes, all underscore-prefixed children of the run root.
+        assert "s3://b/silver/runs/r1/_passing/" in paths
         assert "s3://b/silver/runs/r1/_failed/" in paths
         assert "s3://b/silver/runs/r1/_diagnostics/" in paths
-        assert "s3://b/silver/runs/r1/" in paths
+        # The run root is a CONTAINER — it must NEVER be a write target.
+        assert "s3://b/silver/runs/r1/" not in paths
+        assert result.passing_split_path == "s3://b/silver/runs/r1/_passing/"
         assert result.failed_split_path == "s3://b/silver/runs/r1/_failed/"
         assert result.diagnostics_split_path == "s3://b/silver/runs/r1/_diagnostics/"
 
@@ -482,6 +557,15 @@ class TestThreeWaySplit:
         result = validate_silver(spark, "s3://b/silver/runs/r1/")
         assert result.suspicious_row_count == 7
         assert result.passed
+
+    def test_reads_from_all_staging_child_not_run_root(self):
+        """The read source is the _all/ staging child, never the run root, so
+        the passing write (to _passing/) can never overwrite the read source."""
+        spark = _make_spark_mock(row_count=1_000, speed_over=1, failed_count=1)
+        validate_silver(spark, "s3://b/silver/runs/r1/")
+        # spark.read.parquet is called once, against the _all/ staging path.
+        read_paths = [c.args[0] for c in spark.read.parquet.call_args_list if c.args]
+        assert read_paths == ["s3://b/silver/runs/r1/_all/"]
 
 
 # ---------------------------------------------------------------------------
